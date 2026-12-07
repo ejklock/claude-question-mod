@@ -20,8 +20,6 @@ export type Drawing = {
   /** The elements the drawing uses, as the engine resolves them for the pane. */
   elements: Pick<Terminal, 'Box' | 'Button' | 'Progress' | 'Text'>
   pending: PendingRound
-  /** The cells across the pane's body, as the engine reports them for this very draw. */
-  columns: number
   presses: Presses
 }
 
@@ -33,18 +31,14 @@ const ACCENT = 'suggestion'
 /** The color prop of a tone, and no prop at all for the default foreground. */
 const colored = (tone: Tone) => (tone === undefined ? {} : { color: tone })
 
-/** From this many body columns the question list stands beside the question. */
-const TWO_COLUMNS_FROM = 100
-const LIST_COLUMNS = 30
 /** The width of the progress bar in the header, so a long round title wraps in the room that is left. */
 const PROGRESS_COLUMNS = 24
-/** The cells the list's border and padding take from its width. */
-const LIST_CHROME = 4
-/** Cells between the columns, and between the header's parts. */
+/** Cells between the header's parts and between a summary row's parts. */
 const COLUMN_GAP = 2
 /** Cells between the buttons of a row; a row with no gap is drawn with them touching. */
 const BUTTON_GAP = 2
-const SUMMARY_ENTRY = 'Summary & send'
+/** Blank rows between the content and the buttons, and between the buttons and the shortcut line. */
+const FOOTER_GAP_ROWS = 1
 /** The cells the summary gives each question's title before its answer. */
 const SUMMARY_TITLE_COLUMNS = 24
 /** The accent spine drawn before the option under the cursor, and the blank of the same width before the others. */
@@ -96,52 +90,6 @@ function header({ elements: { Box, Progress, Text }, pending }: Drawing) {
   )
 }
 
-/** The mark before a question in the list: the current page, an answer given, or on the summary an answer missing altogether. */
-function listMark(question: Question, index: number, pending: PendingRound): { mark: string; tone: Tone } {
-  if (index === pending.page) return { mark: '▸', tone: ACCENT }
-  if (hasGiven(pending, question)) return { mark: '✓', tone: 'success' }
-  const isMissing = pending.page === pending.round.questions.length && selectedChoice(question, pending.given) === undefined
-
-  return isMissing ? { mark: '✗', tone: 'warning' } : { mark: ' ', tone: undefined }
-}
-
-function list({ elements: { Box, Text }, pending }: Drawing) {
-  const { round, page } = pending
-  const isOnSummary = page === round.questions.length
-
-  return (
-    <Box flexDirection="column" width={LIST_COLUMNS} borderStyle="round" borderColor="subtle" paddingX={1}>
-      <Text>Questions</Text>
-      {round.questions.map((question, index) => {
-        const { mark, tone } = listMark(question, index, pending)
-        const prefix = `${mark} ${index + 1} `
-
-        return (
-          <Text {...colored(tone)} bold={index === page}>
-            {`${prefix}${cutAt(singleLine(question.title), LIST_COLUMNS - LIST_CHROME - prefix.length)}`}
-          </Text>
-        )
-      })}
-      <Text {...colored(isOnSummary ? ACCENT : undefined)} bold={isOnSummary}>
-        {`${isOnSummary ? '▸' : ' '} ${SUMMARY_ENTRY}`}
-      </Text>
-    </Box>
-  )
-}
-
-/** The page's content beside the list from the width that has room for it, else alone. */
-function withList(drawing: Drawing, content: ReturnType<Terminal['Box']>) {
-  const { Box } = drawing.elements
-  if (drawing.columns < TWO_COLUMNS_FROM) return content
-
-  return (
-    <Box gap={COLUMN_GAP}>
-      {list(drawing)}
-      {content}
-    </Box>
-  )
-}
-
 /** One option: the spine in the accent when it is the one under the cursor, then its button, then the word `recommended` after the recommended label. */
 function optionRow({ elements: { Box, Button, Text }, pending, presses }: Drawing, question: Question, index: number) {
   const option = question.options[index]
@@ -159,9 +107,9 @@ function optionRow({ elements: { Box, Button, Text }, pending, presses }: Drawin
 /**
  * Draws the page of the question the stored round is on.
  *
- * From 100 body columns the question list stands to the left of the question; below, the question fills the pane. Each option is a row apart from the next by a blank row: the accent spine before the one under the cursor, `●` for the chosen option and `○` for the others, and the word `recommended` after the recommended label.
+ * One column at every width: the header, the place line, the question and its options. Each option is a row apart from the next by a blank row: the accent spine before the one under the cursor, `●` for the chosen option and `○` for the others, and the word `recommended` after the recommended label. A blank row stands above the buttons and another between the buttons and the shortcut line.
  *
- * @param {Drawing} drawing - The elements, the stored round, the body columns and what a press does.
+ * @param {Drawing} drawing - The elements, the stored round and what a press does.
  * @param {Question} question - The question on the page.
  * @returns The tree to draw in the pane.
  */
@@ -172,23 +120,20 @@ export function drawPage(drawing: Drawing, question: Question) {
   return (
     <Box flexDirection="column" gap={1}>
       {header(drawing)}
-      {withList(
-        drawing,
-        <Box flexDirection="column" flexGrow={1}>
-          <Text>{`Question ${page + 1} of ${round.questions.length}`}</Text>
-          <Text bold wrap="wrap">
-            {question.title}
-          </Text>
-          <Box flexDirection="column" gap={1}>
-            {question.options.map((_, index) => optionRow(drawing, question, index))}
-          </Box>
-          <Box justifyContent="space-between" gap={BUTTON_GAP}>
-            <Button key="back" variant="secondary" hotkey="p" label="← Back" onPress={() => drawing.presses.back()} />
-            <Button key="accept" variant="primary" hotkey="n" label="Next →" onPress={() => drawing.presses.next()} />
-          </Box>
-          {shortcutLine(Text, [['↑↓', 'choose'], [`1-${question.options.length}`, 'pick'], ['Enter', 'next'], ['Esc', 'close']])}
-        </Box>,
-      )}
+      <Box flexDirection="column">
+        <Text>{`Question ${page + 1} of ${round.questions.length}`}</Text>
+        <Text bold wrap="wrap">
+          {question.title}
+        </Text>
+        <Box flexDirection="column" gap={1}>
+          {question.options.map((_, index) => optionRow(drawing, question, index))}
+        </Box>
+        <Box justifyContent="space-between" gap={BUTTON_GAP} marginTop={FOOTER_GAP_ROWS} marginBottom={FOOTER_GAP_ROWS}>
+          <Button key="back" variant="secondary" hotkey="p" label="← Back" onPress={() => drawing.presses.back()} />
+          <Button key="accept" variant="primary" hotkey="n" label="Next →" onPress={() => drawing.presses.next()} />
+        </Box>
+        {shortcutLine(Text, [['↑↓', 'choose'], [`1-${question.options.length}`, 'pick'], ['Enter', 'next'], ['Esc', 'close']])}
+      </Box>
     </Box>
   )
 }
@@ -217,9 +162,9 @@ function summaryRow(drawing: Drawing, question: Question, index: number) {
 /**
  * Draws the summary the stored round is on.
  *
- * The same header and, from 100 body columns, the same list as a page; a heading, then per question a row of two columns: its title cut to one shared width in the default foreground, and the answer in bold with a missing one in the warning color and, in italic, a note when the answer is a recommendation not chosen or the page was never opened.
+ * The same header as a page, in one column at every width; a heading, then per question a row of two columns: its title cut to one shared width in the default foreground, and the answer in bold with a missing one in the warning color and, in italic, a note when the answer is a recommendation not chosen or the page was never opened. A blank row stands between the buttons and the shortcut line.
  *
- * @param {Drawing} drawing - The elements, the stored round, the body columns and what a press does.
+ * @param {Drawing} drawing - The elements, the stored round and what a press does.
  * @returns The tree to draw in the pane.
  */
 export function drawSummary(drawing: Drawing) {
@@ -230,23 +175,20 @@ export function drawSummary(drawing: Drawing) {
   return (
     <Box flexDirection="column" gap={1}>
       {header(drawing)}
-      {withList(
-        drawing,
-        <Box flexDirection="column" flexGrow={1}>
-          <Box flexDirection="column" gap={1}>
-            <Text bold>Review your answers</Text>
-            <Box flexDirection="column">
-              {round.questions.map((question, index) => summaryRow(drawing, question, index))}
-              {!unanswered.isComplete && <Text color="warning">{`Cannot send yet: answer ${unanswered.unanswered.join(', ')}`}</Text>}
-            </Box>
-            <Box justifyContent="space-between" gap={BUTTON_GAP}>
-              <Button key="back" variant="secondary" hotkey="p" label="← Back" onPress={() => drawing.presses.back()} />
-              <Button key="send" variant="primary" hotkey="s" dimColor={!unanswered.isComplete} label="Send answers" onPress={() => drawing.presses.send()} />
-            </Box>
+      <Box flexDirection="column">
+        <Box flexDirection="column" gap={1}>
+          <Text bold>Review your answers</Text>
+          <Box flexDirection="column">
+            {round.questions.map((question, index) => summaryRow(drawing, question, index))}
+            {!unanswered.isComplete && <Text color="warning">{`Cannot send yet: answer ${unanswered.unanswered.join(', ')}`}</Text>}
           </Box>
-          {shortcutLine(Text, [['Enter', 'send'], ['←', 'back'], ['Esc', 'close']])}
-        </Box>,
-      )}
+          <Box justifyContent="space-between" gap={BUTTON_GAP} marginBottom={FOOTER_GAP_ROWS}>
+            <Button key="back" variant="secondary" hotkey="p" label="← Back" onPress={() => drawing.presses.back()} />
+            <Button key="send" variant="primary" hotkey="s" dimColor={!unanswered.isComplete} label="Send answers" onPress={() => drawing.presses.send()} />
+          </Box>
+        </Box>
+        {shortcutLine(Text, [['Enter', 'send'], ['←', 'back'], ['Esc', 'close']])}
+      </Box>
     </Box>
   )
 }

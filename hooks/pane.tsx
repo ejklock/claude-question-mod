@@ -212,10 +212,10 @@ const FOCUS_HINT = 'Click here or press ctrl+x tab to answer'
 /**
  * Draws the page or the summary the stored round is on.
  *
- * While the person has not given the pane the keyboard, a highlighted first line says how to give it the keys; the line goes once the engine reports the pane focused. The columns come from this very render event, so a resize redraws the layout.
+ * While the person has not given the pane the keyboard, a highlighted first line says how to give it the keys; the line goes once the engine reports the pane focused.
  *
  * @param {Host} $ - The hook's engine handle.
- * @param {Parameters<Hook<'ui.render'>>[1]} e - The render event of the pane, its props saying whether the pane has the keyboard and how many columns its body has.
+ * @param {Parameters<Hook<'ui.render'>>[1]} e - The render event of the pane, its props saying whether the pane has the keyboard.
  * @param {PendingRound} pending - The stored round.
  * @returns The tree to draw in the pane.
  */
@@ -223,14 +223,13 @@ function drawRound($: Host, e: Parameters<Hook<'ui.render'>>[1], pending: Pendin
   const elements = $.ui.resolve(e)
   const { Box, Text } = elements
   const question = pending.round.questions[pending.page]
-  const columns = e.component === 'Pane' ? e.props.bodyColumns : 0
   const presses: Presses = {
     choose: index => act($, current => choose(current, index)),
     back: () => act($, current => step(current, 'back')),
     next: () => act($, current => step(current, 'accept')),
     send: () => act($, current => step(current, 'accept')),
   }
-  const drawing = { elements, pending, columns, presses }
+  const drawing = { elements, pending, presses }
   const focusHint = e.component !== 'Pane' || e.props.isFocused ? undefined : (
     <Text bold inverse>
       {FOCUS_HINT}

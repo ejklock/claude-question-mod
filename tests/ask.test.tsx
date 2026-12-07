@@ -1687,10 +1687,6 @@ const spinesOf = async (ui: Pane) => (await optionRowsOf(ui)).map(row => [textOf
 /** The label each option's button is drawn with, in order. */
 const buttonLabelsOf = async (ui: Pane) => (await optionRowsOf(ui)).map(row => String(row.children.filter(isNode).find(child => child.type === 'Button')?.props?.['label']))
 
-/** The bordered Box of the pane that holds no button: the question list. */
-const listOf = async (ui: Pane) =>
-  (await ui.findAll({ type: 'Box' })).find(box => box.props['borderStyle'] === 'round' && !box.children.some(child => isNode(child) && child.type === 'Button'))
-
 const ACCENT = 'suggestion'
 /** The mod's theme keys, and the engine's own key for the track of a progress bar it draws. */
 const THEME_COLORS: readonly unknown[] = ['suggestion', 'success', 'warning', 'subtle', 'userMessageBackground']
@@ -1703,14 +1699,6 @@ function colorsIn(node: unknown): unknown[] {
   return [...own, ...(node.children ?? []).flatMap(colorsIn)]
 }
 
-const LONG_TITLE_ROUND: Round = {
-  title: 'Release plan',
-  questions: [
-    { id: 'q1', title: longText('title'), options: [{ id: 'a', label: 'Main' }, { id: 'b', label: 'Release' }], recommended: 'b' },
-    { id: 'q2', title: 'Which tag?', options: [{ id: 'a', label: 'Latest' }, { id: 'b', label: 'Next' }] },
-  ],
-}
-
 const THREE_OPEN: Round = {
   title: 'Smoke do pane',
   questions: [
@@ -1720,62 +1708,85 @@ const THREE_OPEN: Round = {
   ],
 }
 
-test('from 100 body columns the question list stands beside the question, marking the answered, the current and the summary', async ($, on) => {
+/** The pane's drawn rows from the top, one string per terminal row and an empty string for a blank row. */
+const rowsOf = async (ui: Pane) => layoutRows(await ui.drawn())
+
+/** The index of the first drawn row that holds `text`, failing the test when none does. */
+function rowWith(rows: readonly string[], text: string): number {
+  const at = rows.findIndex(row => row.includes(text))
+  expect(at, `a row with ${text}`).toBeGreaterThanOrEqual(0)
+
+  return at
+}
+
+/** Expects one blank row above the buttons row and one between it and the shortcut line, and the row above the blank to be `above`. */
+function expectRoomyFooter(rows: readonly string[], buttonsText: string, above: string) {
+  const at = rowWith(rows, buttonsText)
+  expect(rows[at - 2], 'the row above the blank one').toContain(above)
+  expect(rows[at - 1], 'the row above the buttons').toBe('')
+  expect(rows[at + 1], 'the row below the buttons').toBe('')
+  expect(rows[at + 2], 'the shortcut line').toContain('Esc close')
+}
+
+for (const columns of [80, 100, 120]) {
+  test(`at ${columns} body columns a page is one column with no question list and no bordered box, and a blank row above and below the buttons`, async ($, on) => {
+    const { beneath, clock } = await session(on, $, 'drawn')
+    const answer = ask($, THREE_OPEN)
+    await clock.settle()
+    const ui = await drawnAt($, columns)
+
+    const texts = (await ui.findAll({ type: 'Text' })).map(text => text.text)
+    expect(texts).not.toContain('Questions')
+    expect(texts.some(text => text.includes('Summary & send'))).toBe(false)
+    expect((await ui.findAll({ type: 'Box' })).filter(box => box.props['borderStyle'] !== undefined)).toHaveLength(0)
+    const rows = await rowsOf(ui)
+    expect(rows[0]).toContain('Smoke do pane')
+    expect(rows[0]).toContain('Answered 0 / 3')
+    expect(rows[rowWith(rows, 'Question 1 of 3')]).toBe('Question 1 of 3')
+    expect(rows[rowWith(rows, 'Which branch?')]).toBe('Which branch?')
+    expect(rowWith(rows, 'Question 1 of 3')).toBeLessThan(rowWith(rows, 'Which branch?'))
+    expect(rowWith(rows, 'Which branch?')).toBeLessThan(rowWith(rows, 'Main'))
+    expectRoomyFooter(rows, '← Back', 'Release')
+    expect(rows.at(-1), 'the shortcut line is the last row').toContain('Esc close')
+    beneath.endBy('person')
+    await answer
+    await ui.unmount()
+  })
+
+  test(`at ${columns} body columns the summary is one column with no question list and no bordered box, and a blank row above and below the buttons`, async ($, on) => {
+    const { beneath, clock } = await session(on, $, 'drawn')
+    const answer = ask($, THREE_OPEN)
+    await clock.settle()
+    const ui = await drawnAt($, columns)
+    await next(ui, 3)
+
+    const texts = (await ui.findAll({ type: 'Text' })).map(text => text.text)
+    expect(texts).not.toContain('Questions')
+    expect(texts.some(text => text.includes('Summary & send'))).toBe(false)
+    expect((await ui.findAll({ type: 'Box' })).filter(box => box.props['borderStyle'] !== undefined)).toHaveLength(0)
+    const rows = await rowsOf(ui)
+    expect(rows[0]).toContain('Smoke do pane')
+    expect(rows[rowWith(rows, 'Review your answers')]).toBe('Review your answers')
+    expectRoomyFooter(rows, '← Back', 'Cannot send yet')
+    beneath.endBy('person')
+    await answer
+    await ui.unmount()
+  })
+}
+
+test('a complete summary has a blank row between its last review row and the buttons, and one between the buttons and the shortcut line', async ($, on) => {
   const { beneath, clock } = await session(on, $, 'drawn')
-  const answer = ask($, THREE_OPEN)
+  const answer = ask($, ROUND)
   await clock.settle()
   const ui = await drawnAt($, 100)
-  await ui.press({ key: 'option-0' })
-  await ui.press({ key: 'accept' })
+  await next(ui, 2)
 
-  const texts = (await ui.findAll({ type: 'Text' })).map(text => text.text)
-  expect(texts).toContain('Questions')
-  expect(texts).toContain('✓ 1 Which branch?')
-  expect(texts).toContain('▸ 2 Which tag?')
-  expect(texts).toContain('  3 Which notes?')
-  expect(texts).toContain('  Summary & send')
-  expect(texts).toContain('Which tag?')
-  const list = await listOf(ui)
-  const row = (await ui.findAll({ type: 'Box' })).find(box => box.children.some(child => isNode(child) && child.props?.['borderStyle'] === 'round' && textOf(child).includes('Questions')))
-  expect(list).toBeDefined()
-  expect(row?.props['flexDirection']).not.toBe('column')
+  const rows = await rowsOf(ui)
+  expect(rows.some(row => row.includes('Cannot send yet'))).toBe(false)
+  expectRoomyFooter(rows, 'Send answers', 'Which tag?')
   beneath.endBy('person')
   await answer
   await ui.unmount()
-})
-
-test('below 100 body columns the page is one column with no question list', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'drawn')
-  const answer = ask($, THREE_OPEN)
-  await clock.settle()
-  const ui = await drawnAt($, 99)
-
-  expect(await listOf(ui)).toBeUndefined()
-  const texts = (await ui.findAll({ type: 'Text' })).map(text => text.text)
-  expect(texts).not.toContain('Questions')
-  expect(texts.some(text => text.includes('Summary & send'))).toBe(false)
-  expect(texts).toContain('Which branch?')
-  beneath.endBy('person')
-  await answer
-  await ui.unmount()
-})
-
-test('the summary draws the same list from 100 body columns and none below', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'drawn')
-  const answer = ask($, THREE_OPEN)
-  await clock.settle()
-  const wide = await drawnAt($, 100)
-  await next(wide, 3)
-
-  expect(await listOf(wide)).toBeDefined()
-  expect((await wide.findAll({ type: 'Text' })).map(text => text.text)).toContain('▸ Summary & send')
-  await wide.unmount()
-  const narrow = await drawnAt($, 99)
-  expect(await listOf(narrow)).toBeUndefined()
-  expect(await shown(narrow)).toMatch(/review your answers/i)
-  beneath.endBy('person')
-  await answer
-  await narrow.unmount()
 })
 
 test('the header shows the round title and the progress of the answers given, and still the progress with no title', async ($, on) => {
@@ -1804,24 +1815,6 @@ test('the header shows the round title and the progress of the answers given, an
   await untitled.unmount()
 })
 
-test('a 300-character question title is cut in the list to its width and drawn whole beside it', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'drawn')
-  const answer = ask($, LONG_TITLE_ROUND)
-  await clock.settle()
-  const ui = await drawnAt($, 100)
-
-  const texts = (await ui.findAll({ type: 'Text' })).map(text => text.text)
-  const entry = texts.find(text => text.startsWith('▸ 1 title'))
-  expect(entry?.endsWith('…')).toBe(true)
-  const list = await listOf(ui)
-  const room = Number(list?.props['width']) - 2 - 2 * Number(list?.props['paddingX'])
-  expect([...(entry ?? '')].length).toBeLessThanOrEqual(room)
-  expect(texts).toContain(longText('title'))
-  beneath.endBy('person')
-  await answer
-  await ui.unmount()
-})
-
 test('the focus line still comes first while the pane lacks the keyboard in the wide layout, and is gone once it has it', async ($, on) => {
   const { beneath, clock } = await session(on, $, 'drawn')
   const answer = ask($, ROUND)
@@ -1837,7 +1830,7 @@ test('the focus line still comes first while the pane lacks the keyboard in the 
   await holding.unmount()
 })
 
-for (const columns of [100, 80]) {
+for (const columns of [120, 100, 80]) {
   test(`at ${columns} body columns every option is a spine row drawn whole, the spine on the chosen one, a ●/○ mark, no border and a blank row between options`, async ($, on) => {
     const { beneath, clock } = await session(on, $, 'drawn')
     const answer = ask($, LONG_ROUND)
@@ -1919,7 +1912,7 @@ async function shortcutRuns(ui: Pane, last: string) {
   return { line, runs: runs.filter(([text]) => text !== '') }
 }
 
-for (const columns of [100, 80]) {
+for (const columns of [120, 100, 80]) {
   test(`at ${columns} body columns the page reads in the accent and the default foreground, with the question title bold and the progress labelled Answered`, async ($, on) => {
     const { beneath, clock } = await session(on, $, 'drawn')
     const answer = ask($, ROUND)
@@ -1945,29 +1938,6 @@ for (const columns of [100, 80]) {
     await ui.unmount()
   })
 }
-
-test('the wide page draws the question list in the default foreground, the current row in the accent and the answered mark in success', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'drawn')
-  const answer = ask($, { ...ROUND, questions: [...ROUND.questions, { id: 'q3', title: 'Which notes?', options: [{ id: 'a', label: 'Short' }, { id: 'b', label: 'Long' }] }] })
-  await clock.settle()
-  const ui = await drawnAt($, 100)
-  await next(ui, 1)
-
-  const [heading] = await textsShowing(ui, 'Questions')
-  expect(isMuted(heading?.props ?? {})).toBe(false)
-  const [answered] = await textsShowing(ui, '✓ 1 Which branch?')
-  expect(answered?.props['color']).toBe('success')
-  const [current] = await textsShowing(ui, '▸ 2 Which tag?')
-  expect(current?.props['color']).toBe('suggestion')
-  const [waiting] = await textsShowing(ui, '  3 Which notes?')
-  expect(waiting?.props['color']).toBeUndefined()
-  expect(isMuted(waiting?.props ?? {})).toBe(false)
-  const [entry] = await textsShowing(ui, '  Summary & send')
-  expect(isMuted(entry?.props ?? {})).toBe(false)
-  beneath.endBy('person')
-  await answer
-  await ui.unmount()
-})
 
 test('the page shortcut line shows each key in the accent and each word in the default foreground', async ($, on) => {
   const { beneath, clock } = await session(on, $, 'drawn')
@@ -2064,26 +2034,6 @@ test('the summary says in italic that an answer is a recommendation not chosen a
   await unopened.unmount()
 })
 
-test('from 100 body columns the list beside the summary shows its summary entry in the accent and bold and no question row muted', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'drawn')
-  const answer = ask($, THREE_OPEN)
-  await clock.settle()
-  const ui = await drawnAt($, 100)
-  await next(ui, 3)
-
-  const [entry] = await textsShowing(ui, '▸ Summary & send')
-  expect(entry?.props['color']).toBe('suggestion')
-  expect(entry?.props['bold']).toBe(true)
-  for (const row of ['✗ 1 Which branch?', '✗ 2 Which tag?', '✗ 3 Which notes?']) {
-    const [shownRow] = await textsShowing(ui, row)
-    expect(shownRow, row).toBeDefined()
-    expect(isMuted(shownRow?.props ?? {})).toBe(false)
-  }
-  beneath.endBy('person')
-  await answer
-  await ui.unmount()
-})
-
 test('no color but a theme key is drawn on a page, on the summary, or in the wide layout', async ($, on) => {
   const { beneath, clock } = await session(on, $, 'drawn')
   const answer = ask($, OPEN_ROUND)
@@ -2104,24 +2054,40 @@ test('no color but a theme key is drawn on a page, on the summary, or in the wid
   await narrow.unmount()
 })
 
-/**
- * The terminal rows a drawn tree takes, one per text or button and none for a wrapped line: a column adds its children and the gaps between them, a row is as tall as its tallest child, a border adds two rows.
- *
- * Only what the pane draws is counted here: it sets no padding above or below, and the engine's progress bar is a column of a text and a one-row track.
- */
-function rowsDrawn(node: unknown): number {
-  if (!isNode(node)) return typeof node === 'string' ? 1 : 0
-  if (node.type !== 'Box') return 1
-  const children = (node.children ?? []).filter(child => child !== undefined && child !== null && child !== false)
-  const heights = children.map(rowsDrawn)
-  const border = node.props?.['borderStyle'] === undefined ? 0 : 2
-  const height = node.props?.['height']
-  if (typeof height === 'number') return height + border
-  const gap = Number(node.props?.['gap'] ?? 0)
-  const inside = node.props?.['flexDirection'] === 'column' ? heights.reduce((total, rows) => total + rows, 0) + gap * Math.max(0, heights.length - 1) : Math.max(0, ...heights)
+/** `count` blank rows, none when absent. */
+const blankRows = (count: unknown) => Array.from({ length: Number(count ?? 0) }, () => '')
 
-  return inside + border
+/** The rows of a column's children, one above the next with `gap` blank rows between. */
+const stackedRows = (children: string[][], gap: unknown) => children.flatMap((rows, at) => [...(at > 0 ? blankRows(gap) : []), ...rows])
+
+/** The rows of a row's children, side by side: as many as the tallest child, each the texts of the children on that row. */
+const besideRows = (children: string[][]) =>
+  Array.from({ length: Math.max(0, ...children.map(rows => rows.length)) }, (_, row) => children.map(rows => rows[row] ?? '').filter(text => text !== '').join(' '))
+
+/** The rows of what a Box holds, before its border and margins. */
+function insideRows(props: Record<string, unknown>, children: string[][]) {
+  if (typeof props['height'] === 'number') return blankRows(props['height'])
+
+  return props['flexDirection'] === 'column' ? stackedRows(children, props['gap']) : besideRows(children)
 }
+
+/**
+ * The terminal rows a drawn tree takes, one string per row and an empty string for a blank one: a text or a button is one row, a column stacks its children with the gap between them, a row is as tall as its tallest child and shows the children's rows side by side, a border adds a blank row above and below, a margin adds blank rows outside.
+ *
+ * Only what the pane draws is counted here: it sets no padding above or below, a wrapped line counts as one, and the engine's progress bar is one row.
+ */
+function layoutRows(node: unknown): string[] {
+  if (!isNode(node)) return typeof node === 'string' ? [node] : []
+  if (node.type !== 'Box') return [textOf(node).replace(/\s+/g, ' ').trim() || String(node.type)]
+  const props = node.props ?? {}
+  const children = (node.children ?? []).filter(child => child !== undefined && child !== null && child !== false).map(layoutRows)
+  const border = blankRows(props['borderStyle'] === undefined ? 0 : 1)
+
+  return [...blankRows(props['marginTop'] ?? props['marginY']), ...border, ...insideRows(props, children), ...border, ...blankRows(props['marginBottom'] ?? props['marginY'])]
+}
+
+/** The number of terminal rows a drawn tree takes. */
+const rowsDrawn = (node: unknown) => layoutRows(node).length
 
 const twoOptions = [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }]
 const sixOptions = ['a', 'b', 'c', 'd', 'e', 'f'].map(id => ({ id, label: `Option ${id}` }))

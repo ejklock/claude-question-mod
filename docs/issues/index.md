@@ -9,4 +9,4 @@
 * [0005 — A question shows a Mermaid diagram drawn as a Unicode card](0005-a-question-shows-a-mermaid-diagram-drawn-as-a-unicode-card.md) - open
 * [0006 — Release 0.1.0 of the Claude Code mod with a README, media and a marketplace entry](0006-release-0-1-0-of-the-claude-code-mod-with-a-readme-media-and-a-marketplace-entry.md) - open
 * [0007 — A pi extension serves the same ask tool from the shared core](0007-a-pi-extension-serves-the-same-ask-tool-from-the-shared-core.md) - open
-* [0008 — The pane draws a round in a responsive two-column layout with bordered option cards, theme colors and progress](0008-the-pane-draws-a-round-in-a-responsive-two-column-layout-with-bordered-option-cards-theme-colors-and-progress.md) - open
+* [0008 — The pane draws a round in one column with an accent spine, theme colors, progress and a review page](0008-the-pane-draws-a-round-in-one-column-with-an-accent-spine-theme-colors-progress-and-a-review-page.md) - open

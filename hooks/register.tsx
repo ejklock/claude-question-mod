@@ -22,13 +22,16 @@ const HEADER_GAP_ROWS = 1
 const PLACE_ROWS = 1
 const TITLE_ROWS = 1
 const BUTTON_ROWS = 1
+// The blank row above the buttons of a page, and the one between the buttons and the shortcut line of a page and of the summary.
+const PAGE_BUTTON_GAP_ROWS = 2
+const SUMMARY_BUTTON_GAP_ROWS = 1
 const SHORTCUT_ROWS = 1
 const SUMMARY_HEADING_ROWS = 1
 // The blank rows between the heading, the answers with the warning under them, and the buttons of the summary.
 const SUMMARY_GAP_ROWS = 2
 const SEND_WARNING_ROWS = 1
-const PAGE_CHROME_ROWS = FOCUS_LINE_ROWS + HEADER_ROWS + HEADER_GAP_ROWS + PLACE_ROWS + TITLE_ROWS + BUTTON_ROWS + SHORTCUT_ROWS
-const SUMMARY_CHROME_ROWS = FOCUS_LINE_ROWS + HEADER_ROWS + HEADER_GAP_ROWS + SUMMARY_HEADING_ROWS + SUMMARY_GAP_ROWS + SEND_WARNING_ROWS + BUTTON_ROWS + SHORTCUT_ROWS
+const PAGE_CHROME_ROWS = FOCUS_LINE_ROWS + HEADER_ROWS + HEADER_GAP_ROWS + PLACE_ROWS + TITLE_ROWS + PAGE_BUTTON_GAP_ROWS + BUTTON_ROWS + SHORTCUT_ROWS
+const SUMMARY_CHROME_ROWS = FOCUS_LINE_ROWS + HEADER_ROWS + HEADER_GAP_ROWS + SUMMARY_HEADING_ROWS + SUMMARY_GAP_ROWS + SEND_WARNING_ROWS + SUMMARY_BUTTON_GAP_ROWS + BUTTON_ROWS + SHORTCUT_ROWS
 
 // What the engine puts beside a tool's own arguments.
 const RESERVED: ReadonlySet<string> = new Set(['tool', 'tool_use_id', 'agentId', 'requestMeta'])
@@ -52,7 +55,7 @@ const paneRows = (round: Round) => {
   return Math.max(mostOptions * OPTION_ROWS + (mostOptions - 1) * OPTION_GAP_ROWS + PAGE_CHROME_ROWS, round.questions.length + SUMMARY_CHROME_ROWS)
 }
 
-// Body columns the pane asks for: the widest layout the drawing has room for. The engine docks the pane at most 45% of the terminal's columns, so the request needs no measure of the terminal.
+// Body columns the pane asks for. The engine docks the pane at most 45% of the terminal's columns, so the request needs no measure of the terminal.
 const PANE_COLUMNS = 120
 
 const openArgs = (round: Round) => ({
