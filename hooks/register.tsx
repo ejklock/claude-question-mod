@@ -21,6 +21,8 @@ const HEADER_ROWS = 2
 const HEADER_GAP_ROWS = 1
 const PLACE_ROWS = 1
 const TITLE_ROWS = 1
+// The blank row between the question title and the first option of a page.
+const TITLE_GAP_ROWS = 1
 const BUTTON_ROWS = 1
 // The blank row above the buttons of a page, and the one between the buttons and the shortcut line of a page and of the summary.
 const PAGE_BUTTON_GAP_ROWS = 2
@@ -30,7 +32,7 @@ const SUMMARY_HEADING_ROWS = 1
 // The blank rows between the heading, the answers with the warning under them, and the buttons of the summary.
 const SUMMARY_GAP_ROWS = 2
 const SEND_WARNING_ROWS = 1
-const PAGE_CHROME_ROWS = FOCUS_LINE_ROWS + HEADER_ROWS + HEADER_GAP_ROWS + PLACE_ROWS + TITLE_ROWS + PAGE_BUTTON_GAP_ROWS + BUTTON_ROWS + SHORTCUT_ROWS
+const PAGE_CHROME_ROWS = FOCUS_LINE_ROWS + HEADER_ROWS + HEADER_GAP_ROWS + PLACE_ROWS + TITLE_ROWS + TITLE_GAP_ROWS + PAGE_BUTTON_GAP_ROWS + BUTTON_ROWS + SHORTCUT_ROWS
 const SUMMARY_CHROME_ROWS = FOCUS_LINE_ROWS + HEADER_ROWS + HEADER_GAP_ROWS + SUMMARY_HEADING_ROWS + SUMMARY_GAP_ROWS + SEND_WARNING_ROWS + SUMMARY_BUTTON_GAP_ROWS + BUTTON_ROWS + SHORTCUT_ROWS
 
 // What the engine puts beside a tool's own arguments.

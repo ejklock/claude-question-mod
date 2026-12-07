@@ -1774,6 +1774,56 @@ for (const columns of [80, 100, 120]) {
   })
 }
 
+/**
+ * Expects the title to run from the row under the place line to the row above the first blank one, whether it is drawn on one row or several, with exactly one blank row after its last row, the first option right below it, and one blank row between options.
+ */
+function expectTitleApart(rows: readonly string[], title: string, options: readonly string[]) {
+  const words = title.split(' ')
+  const place = rowWith(rows, 'Question 1 of')
+  const blank = rows.indexOf('', place + 1)
+  const firstOption = blank + 1
+  expect(rows[place + 1], 'the first words of the title directly under the place line').toContain(words.slice(0, 2).join(' '))
+  expect(rows[blank - 1], 'the last words of the title above the blank row').toContain(words.slice(-2).join(' '))
+  expect(rows[firstOption], 'the first option right below the blank row').toContain(options[0])
+  options.slice(1).forEach((label, index) => {
+    const next = firstOption + 2 * (index + 1)
+    expect(rows[next - 1], 'the blank row between options').toBe('')
+    expect(rows[next], 'the next option').toContain(label)
+  })
+}
+
+const pageRows = async ($: Engine, on: On, round: Round) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, round)
+  await clock.settle()
+  const ui = await drawnAt($, 120)
+  const rows = await rowsOf(ui)
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+
+  return rows
+}
+
+test('a two-option page has exactly one blank row between the question title and the first option', async ($, on) => {
+  const rows = await pageRows($, on, { questions: [{ id: 'q1', title: 'Pick one', options: twoOptions }] })
+
+  expectTitleApart(rows, 'Pick one', ['A', 'B'])
+})
+
+test('a six-option page has exactly one blank row between the question title and the first option', async ($, on) => {
+  const rows = await pageRows($, on, { questions: [{ id: 'q1', title: 'Pick one', options: sixOptions }] })
+
+  expectTitleApart(rows, 'Pick one', sixOptions.map(option => option.label))
+})
+
+test('a long question title has exactly one blank row after its last row and no blank row inside it', async ($, on) => {
+  const title = 'Which of the many branches of this repository should the release be cut from when the freeze lifts on Friday afternoon?'
+  const rows = await pageRows($, on, { questions: [{ id: 'q1', title, options: twoOptions }] })
+
+  expectTitleApart(rows, title, ['A', 'B'])
+})
+
 test('a complete summary has a blank row between its last review row and the buttons, and one between the buttons and the shortcut line', async ($, on) => {
   const { beneath, clock } = await session(on, $, 'drawn')
   const answer = ask($, ROUND)
@@ -1815,7 +1865,7 @@ test('the header shows the round title and the progress of the answers given, an
   await untitled.unmount()
 })
 
-test('the focus line still comes first while the pane lacks the keyboard in the wide layout, and is gone once it has it', async ($, on) => {
+test('the focus line still comes first while the pane lacks the keyboard in the one-column layout, and is gone once it has it', async ($, on) => {
   const { beneath, clock } = await session(on, $, 'drawn')
   const answer = ask($, ROUND)
   await clock.settle()
@@ -1847,7 +1897,9 @@ for (const columns of [120, 100, 80]) {
     const container = (await ui.findAll({ type: 'Box' })).find(box => box.children.length === 6 && box.children.every(child => isNode(child) && (child.children ?? []).some(isOptionButton)))
     expect(container?.props['flexDirection']).toBe('column')
     expect(container?.props['gap']).toBe(1)
-    expect(rowsDrawn(container)).toBe(6 + 5)
+    const containerRows = layoutRows(container)
+    expect(containerRows[0], 'the blank row between the title and the first option').toBe('')
+    expect(containerRows.slice(1)).toHaveLength(6 + 5)
     await ui.press({ key: 'option-0' })
     expect((await spinesOf(ui)).map(([text]) => text)).toEqual(['▌', ' ', ' ', ' ', ' ', ' '])
     expect((await buttonLabelsOf(ui)).map(label => label[0])).toEqual(['●', '○', '○', '○', '○', '○'])
@@ -2034,7 +2086,7 @@ test('the summary says in italic that an answer is a recommendation not chosen a
   await unopened.unmount()
 })
 
-test('no color but a theme key is drawn on a page, on the summary, or in the wide layout', async ($, on) => {
+test('no color but a theme key is drawn on a page, on the summary, or in the one-column layout', async ($, on) => {
   const { beneath, clock } = await session(on, $, 'drawn')
   const answer = ask($, OPEN_ROUND)
   await clock.settle()

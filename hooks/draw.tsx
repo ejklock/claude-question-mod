@@ -39,6 +39,8 @@ const COLUMN_GAP = 2
 const BUTTON_GAP = 2
 /** Blank rows between the content and the buttons, and between the buttons and the shortcut line. */
 const FOOTER_GAP_ROWS = 1
+/** Blank rows between the question title and the first option. */
+const TITLE_GAP_ROWS = 1
 /** The cells the summary gives each question's title before its answer. */
 const SUMMARY_TITLE_COLUMNS = 24
 /** The accent spine drawn before the option under the cursor, and the blank of the same width before the others. */
@@ -107,7 +109,7 @@ function optionRow({ elements: { Box, Button, Text }, pending, presses }: Drawin
 /**
  * Draws the page of the question the stored round is on.
  *
- * One column at every width: the header, the place line, the question and its options. Each option is a row apart from the next by a blank row: the accent spine before the one under the cursor, `●` for the chosen option and `○` for the others, and the word `recommended` after the recommended label. A blank row stands above the buttons and another between the buttons and the shortcut line.
+ * One column at every width: the header, the place line, the question and its options, with a blank row between the question and its first option. Each option is a row apart from the next by a blank row: the accent spine before the one under the cursor, `●` for the chosen option and `○` for the others, and the word `recommended` after the recommended label. A blank row stands above the buttons and another between the buttons and the shortcut line.
  *
  * @param {Drawing} drawing - The elements, the stored round and what a press does.
  * @param {Question} question - The question on the page.
@@ -125,7 +127,7 @@ export function drawPage(drawing: Drawing, question: Question) {
         <Text bold wrap="wrap">
           {question.title}
         </Text>
-        <Box flexDirection="column" gap={1}>
+        <Box flexDirection="column" gap={1} marginTop={TITLE_GAP_ROWS}>
           {question.options.map((_, index) => optionRow(drawing, question, index))}
         </Box>
         <Box justifyContent="space-between" gap={BUTTON_GAP} marginTop={FOOTER_GAP_ROWS} marginBottom={FOOTER_GAP_ROWS}>
