@@ -338,7 +338,7 @@ test('paging back from the first page stays on it, and next from the last page r
   await next(ui)
   expect(await shown(ui)).toMatch(/question 2 of 2/i)
   await next(ui)
-  expect(await shown(ui)).toMatch(/summary/i)
+  expect(await shown(ui)).toMatch(/review your answers/i)
   await ui.press({ key: 'back' })
   expect(await shown(ui)).toMatch(/question 2 of 2/i)
   beneath.endBy('person')
@@ -346,7 +346,7 @@ test('paging back from the first page stays on it, and next from the last page r
   await ui.unmount()
 })
 
-test('each page shows its question and options with the recommendation preselected and starred', async ($, on) => {
+test('each page shows its question and options with the recommendation preselected and named in words', async ($, on) => {
   const { beneath, clock } = await session(on, $, 'drawn')
   const answer = ask($, OPEN_ROUND)
   await clock.settle()
@@ -356,16 +356,17 @@ test('each page shows its question and options with the recommendation preselect
   const first = await optionLabels(ui)
   expect(first).toHaveLength(2)
   expect(first[0]).toContain('Main')
-  expect(first[0]).not.toContain('★')
   expect(first[0]).toContain('○')
   expect(first[1]).toContain('Release')
-  expect(first[1]).toContain('★')
   expect(first[1]).toContain('●')
+  expect(await textsShowing(ui, 'recommended')).toHaveLength(1)
+  expect(await shown(ui)).not.toContain('★')
 
   await ui.press({ key: 'accept' })
   expect(await shown(ui)).toContain('Which tag?')
   const second = await optionLabels(ui)
-  expect(second.some(label => label.includes('●') || label.includes('★'))).toBe(false)
+  expect(second.some(label => label.includes('●'))).toBe(false)
+  expect(await textsShowing(ui, 'recommended')).toHaveLength(0)
 
   beneath.endBy('person')
   await answer
@@ -380,7 +381,7 @@ test('Enter on every page and on the summary sends each recommended option', asy
 
   await enter(ui)
   await enter(ui)
-  expect(await shown(ui)).toMatch(/summary/i)
+  expect(await shown(ui)).toMatch(/review your answers/i)
   await enter(ui)
 
   expect(sentText(await answer)).toBe(SENT_RECOMMENDED)
@@ -396,18 +397,18 @@ test('a question with no recommendation and no choice blocks sending until it is
   await enter(ui)
   await enter(ui)
   const summary = await shown(ui)
-  expect(summary).toMatch(/summary/i)
+  expect(summary).toMatch(/review your answers/i)
   expect(summary).toContain('Which tag?')
-  expect(summary).toMatch(/needs an answer/i)
+  expect(summary).toContain('— not answered')
 
   await enter(ui)
   expect(beneath.closes).toHaveLength(0)
-  expect(await shown(ui)).toMatch(/summary/i)
+  expect(await shown(ui)).toMatch(/review your answers/i)
 
   await ui.press({ key: 'back' })
   await ui.press({ key: 'option-0' })
   await enter(ui)
-  expect(await shown(ui)).not.toMatch(/needs an answer/i)
+  expect(await shown(ui)).not.toContain('— not answered')
   await enter(ui)
 
   expect(sentText(await answer)).toBe(SENT_RECOMMENDED)
@@ -1412,7 +1413,7 @@ test('long text reaches the dialog whole, a typed whole label names its option, 
   }
 })
 
-test('the pane draws each option of a long round whole and the summary draws each whole title', async ($, on) => {
+test('the pane draws each option of a long round whole and the summary cuts each title but draws each answer whole', async ($, on) => {
   const { beneath, clock } = await session(on, $, 'drawn')
   const answer = ask($, LONG_ROUND)
   await clock.settle()
@@ -1426,9 +1427,13 @@ test('the pane draws each option of a long round whole and the summary draws eac
   expect(await shown(ui)).toContain(longText('first'))
   await next(ui, 2)
   const summary = await shown(ui)
-  expect(summary).toContain(longText('first'))
-  expect(summary).toContain(longText('second'))
   expect(summary).toContain(longText('round'))
+  const [first, second] = await summaryRows(ui)
+  expect(first).toContain(longText('option-d'))
+  expect(second).toContain(longText('yes'))
+  expect(first).toMatch(/^first\w*… /)
+  expect(first).not.toContain(longText('first'))
+  expect(second).not.toContain(longText('second'))
   beneath.endBy('person')
   await answer
   await ui.unmount()
@@ -1666,9 +1671,21 @@ test('the buttons of a page and of the summary are drawn at least two cells apar
 /** The pane as the engine draws it at a body width, with or without the keyboard. */
 const drawnAt = ($: Engine, bodyColumns: number, isFocused = true) => $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns, isFocused } })
 
-/** The bordered Boxes of the pane that hold a button: the option cards. */
-const cardsOf = async (ui: Pane) =>
-  (await ui.findAll({ type: 'Box' })).filter(box => box.props['borderStyle'] === 'round' && box.children.some(child => isNode(child) && child.type === 'Button'))
+/** Whether a child is the Button of an option: the only buttons that carry a digit for a hotkey. */
+const isOptionButton = (child: unknown) => isNode(child) && child.type === 'Button' && /^[1-9]$/.test(String(child.props?.['hotkey']))
+
+/** The Boxes of the pane that hold an option's button, one per option in order: the option rows. */
+const optionRowsOf = async (ui: Pane) => (await ui.findAll({ type: 'Box' })).filter(box => box.children.some(isOptionButton))
+
+/** The bordered Boxes of the pane that hold a button. */
+const borderedButtonsOf = async (ui: Pane) =>
+  (await ui.findAll({ type: 'Box' })).filter(box => box.props['borderStyle'] !== undefined && box.children.some(child => isNode(child) && child.type === 'Button'))
+
+/** The first child of each option row, as `[text, color]`: the spine of the row under the cursor, a blank of the same width in the others. */
+const spinesOf = async (ui: Pane) => (await optionRowsOf(ui)).map(row => [textOf(row.children[0]), isNode(row.children[0]) ? row.children[0].props?.['color'] : undefined] as const)
+
+/** The label each option's button is drawn with, in order. */
+const buttonLabelsOf = async (ui: Pane) => (await optionRowsOf(ui)).map(row => String(row.children.filter(isNode).find(child => child.type === 'Button')?.props?.['label']))
 
 /** The bordered Box of the pane that holds no button: the question list. */
 const listOf = async (ui: Pane) =>
@@ -1755,7 +1772,7 @@ test('the summary draws the same list from 100 body columns and none below', asy
   await wide.unmount()
   const narrow = await drawnAt($, 99)
   expect(await listOf(narrow)).toBeUndefined()
-  expect(await shown(narrow)).toMatch(/summary/i)
+  expect(await shown(narrow)).toMatch(/review your answers/i)
   beneath.endBy('person')
   await answer
   await narrow.unmount()
@@ -1821,25 +1838,33 @@ test('the focus line still comes first while the pane lacks the keyboard in the 
 })
 
 for (const columns of [100, 80]) {
-  test(`every option is a bordered card drawn whole at ${columns} body columns, the chosen one's border in the accent`, async ($, on) => {
+  test(`at ${columns} body columns every option is a spine row drawn whole, the spine on the chosen one, a ●/○ mark, no border and a blank row between options`, async ($, on) => {
     const { beneath, clock } = await session(on, $, 'drawn')
     const answer = ask($, LONG_ROUND)
     await clock.settle()
     const ui = await drawnAt($, columns)
 
-    const cards = await cardsOf(ui)
-    expect(cards).toHaveLength(6)
-    for (const [index, option] of LONG_OPTIONS.entries()) expect(textOf(cards[index])).toContain(option.label)
-    expect(cards.map(card => card.props['borderColor'] === ACCENT)).toEqual([false, false, false, true, false, false])
+    expect(await borderedButtonsOf(ui)).toHaveLength(0)
+    const rows = await optionRowsOf(ui)
+    expect(rows).toHaveLength(6)
+    for (const [index, option] of LONG_OPTIONS.entries()) expect(textOf(rows[index])).toContain(option.label)
+    expect(await spinesOf(ui)).toEqual([[' ', undefined], [' ', undefined], [' ', undefined], ['▌', ACCENT], [' ', undefined], [' ', undefined]])
+    expect((await buttonLabelsOf(ui)).map(label => label[0])).toEqual(['○', '○', '○', '●', '○', '○'])
+    expect(await shown(ui)).not.toContain('★')
+    const container = (await ui.findAll({ type: 'Box' })).find(box => box.children.length === 6 && box.children.every(child => isNode(child) && (child.children ?? []).some(isOptionButton)))
+    expect(container?.props['flexDirection']).toBe('column')
+    expect(container?.props['gap']).toBe(1)
+    expect(rowsDrawn(container)).toBe(6 + 5)
     await ui.press({ key: 'option-0' })
-    expect((await cardsOf(ui)).map(card => card.props['borderColor'] === ACCENT)).toEqual([true, false, false, false, false, false])
+    expect((await spinesOf(ui)).map(([text]) => text)).toEqual(['▌', ' ', ' ', ' ', ' ', ' '])
+    expect((await buttonLabelsOf(ui)).map(label => label[0])).toEqual(['●', '○', '○', '○', '○', '○'])
     beneath.endBy('person')
     await answer
     await ui.unmount()
   })
 }
 
-test('a card keeps the hotkey digit of its option, the star of the recommended one, and its press chooses the option', async ($, on) => {
+test('an option row keeps the hotkey digit of its option, says recommended in italic on the recommended one only, and its press chooses the option', async ($, on) => {
   const { beneath, clock } = await session(on, $, 'drawn')
   const answer = ask($, OPEN_ROUND)
   await clock.settle()
@@ -1847,9 +1872,16 @@ test('a card keeps the hotkey digit of its option, the star of the recommended o
 
   const buttons = (await ui.findAll({ type: 'Button' })).filter(button => button.key?.startsWith('option-'))
   expect(buttons.map(button => button.props['hotkey'])).toEqual(['1', '2'])
-  expect(buttons.map(button => button.text.includes('★'))).toEqual([false, true])
+  const rows = await optionRowsOf(ui)
+  const [word] = await textsShowing(ui, 'recommended')
+  expect(await textsShowing(ui, 'recommended')).toHaveLength(1)
+  expect(word?.props['italic']).toBe(true)
+  expect(word?.props['color']).toBeUndefined()
+  expect(word?.props['dimColor']).toBeUndefined()
+  expect(rows.map(row => textOf(row).includes('recommended'))).toEqual([false, true])
   await ui.press({ key: 'option-0' })
   expect((await optionLabels(ui))[0]).toContain('●')
+  expect((await spinesOf(ui)).map(([text]) => text)).toEqual(['▌', ' '])
   beneath.endBy('person')
   await answer
   await ui.unmount()
@@ -1905,8 +1937,7 @@ for (const columns of [100, 80]) {
     expect(isMuted(title?.props ?? {})).toBe(false)
     const [place] = await textsShowing(ui, 'Question 2 of 2')
     expect(isMuted(place?.props ?? {})).toBe(false)
-    const cards = await cardsOf(ui)
-    expect(cards.map(card => card.props['borderColor'] === 'suggestion')).toEqual([true, false, false])
+    expect((await spinesOf(ui)).map(([, color]) => color)).toEqual(['suggestion', undefined, undefined])
     expect(await shown(ui)).not.toContain('Progress')
     expect(await shown(ui)).toContain('Answered 1 / 2')
     beneath.endBy('person')
@@ -1974,25 +2005,80 @@ test('the summary shortcut line shows each key in the accent and each word in th
   await ui.unmount()
 })
 
-test('the summary draws each title, note and heading in the default foreground, the chosen option in the accent and a missing answer as a warning', async ($, on) => {
+test('the summary reads as a review: a bold heading, titles in one shared width, bold answers, a missing answer as a warning and a primary Send answers', async ($, on) => {
   const { beneath, clock } = await session(on, $, 'drawn')
   const answer = ask($, OPEN_ROUND)
   await clock.settle()
   const ui = await drawnAt($, 80)
   await next(ui, 2)
 
-  const text = async (shownText: string) => (await ui.findAll({ type: 'Text' })).find(candidate => candidate.text === shownText)
-  expect((await text('Release'))?.props['color']).toBe('suggestion')
-  const title = await text('1. Which branch? →')
-  expect(title?.props['color']).toBeUndefined()
-  expect(isMuted(title?.props ?? {})).toBe(false)
-  expect(isMuted((await text('(recommended)'))?.props ?? {})).toBe(false)
-  expect((await text('needs an answer'))?.props['color']).toBe('warning')
-  expect((await textsShowing(ui, '✗'))[0]?.props['color']).toBe('warning')
-  expect((await textsShowing(ui, '✓'))[0]?.props['color']).toBe('success')
+  const [heading] = await textsShowing(ui, 'Review your answers')
+  expect(heading?.props['bold']).toBe(true)
+  expect(await shown(ui)).not.toMatch(/^Summary$/m)
+  const rows = (await ui.findAll({ type: 'Box' })).filter(box => box.key?.startsWith('summary-') === true)
+  expect(rows).toHaveLength(2)
+  const lefts = rows.map(row => row.children.filter(isNode)[0])
+  expect(lefts.map(left => textOf(left).trim())).toEqual(['Which branch?', 'Which tag?'])
+  expect(typeof lefts[0]?.props?.['width']).toBe('number')
+  expect(lefts[1]?.props?.['width']).toBe(lefts[0]?.props?.['width'])
+  const titles = await textsShowing(ui, 'Which branch?')
+  expect(titles.some(title => title.props['color'] === undefined && !isMuted(title.props))).toBe(true)
+  const [chosen] = await textsShowing(ui, 'Release')
+  expect(chosen?.props['bold']).toBe(true)
+  expect(chosen?.props['color']).toBeUndefined()
+  const [missing] = await textsShowing(ui, '— not answered')
+  expect(missing?.props['color']).toBe('warning')
+  expect(await shown(ui)).not.toContain('needs an answer')
+  const send = (await ui.findAll({ type: 'Button' })).find(button => button.key === 'send')
+  expect(send?.props['label']).toBe('Send answers')
+  expect(send?.props['hotkey']).toBe('s')
+  expect(send?.props['variant']).toBe('primary')
+  const back = (await ui.findAll({ type: 'Button' })).find(button => button.key === 'back')
+  expect(back?.props['variant']).toBe('secondary')
   expect(colorsIn(await ui.drawn())).not.toContain('claude')
-  expect(await shown(ui)).not.toContain('Progress')
   expect(await shown(ui)).toContain('Answered 1 / 2')
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('the summary says in italic that an answer is a recommendation not chosen and that a page was never opened', async ($, on) => {
+  const { store } = await session(on, $, 'drawn')
+  store.leaveState(step(step(startPending(ROUND, 'toolu_1'), 'accept'), 'forward'))
+  const standing = await drawnAt($, 80)
+
+  const [recommended] = await textsShowing(standing, '(recommended)')
+  expect(recommended?.props['italic']).toBe(true)
+  expect(isMuted(recommended?.props ?? {})).toBe(false)
+  expect(await textsShowing(standing, '(not opened)')).toHaveLength(0)
+  await standing.unmount()
+
+  store.leaveState(step(startPending(ROUND, 'toolu_1'), 'summary'))
+  const unopened = await drawnAt($, 80)
+  const [opened] = await textsShowing(unopened, '(recommended)')
+  const [never] = await textsShowing(unopened, '(recommended) (not opened)')
+  for (const note of [opened, never]) {
+    expect(note?.props['italic']).toBe(true)
+    expect(isMuted(note?.props ?? {})).toBe(false)
+  }
+  await unopened.unmount()
+})
+
+test('from 100 body columns the list beside the summary shows its summary entry in the accent and bold and no question row muted', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, THREE_OPEN)
+  await clock.settle()
+  const ui = await drawnAt($, 100)
+  await next(ui, 3)
+
+  const [entry] = await textsShowing(ui, '▸ Summary & send')
+  expect(entry?.props['color']).toBe('suggestion')
+  expect(entry?.props['bold']).toBe(true)
+  for (const row of ['✗ 1 Which branch?', '✗ 2 Which tag?', '✗ 3 Which notes?']) {
+    const [shownRow] = await textsShowing(ui, row)
+    expect(shownRow, row).toBeDefined()
+    expect(isMuted(shownRow?.props ?? {})).toBe(false)
+  }
   beneath.endBy('person')
   await answer
   await ui.unmount()

@@ -45,6 +45,11 @@ const COLUMN_GAP = 2
 /** Cells between the buttons of a row; a row with no gap is drawn with them touching. */
 const BUTTON_GAP = 2
 const SUMMARY_ENTRY = 'Summary & send'
+/** The cells the summary gives each question's title before its answer. */
+const SUMMARY_TITLE_COLUMNS = 24
+/** The accent spine drawn before the option under the cursor, and the blank of the same width before the others. */
+const SPINE = '▌'
+const NO_SPINE = ' '
 
 const singleLine = (text: string) => text.replace(/\s+/g, ' ')
 
@@ -54,7 +59,7 @@ function optionLabel(question: Question, given: readonly Answer[], index: number
   const option = question.options[index]
   const isSelected = option?.id === selectedChoice(question, given)
 
-  return `${isSelected ? '●' : '○'} ${option?.label ?? ''}${option?.id === question.recommended ? ' ★' : ''}`
+  return `${isSelected ? '●' : '○'} ${option?.label ?? ''}`
 }
 
 /** One line of shortcuts, each key in the accent and its word in the default foreground, the pairs apart by a dot. */
@@ -137,12 +142,16 @@ function withList(drawing: Drawing, content: ReturnType<Terminal['Box']>) {
   )
 }
 
-function card({ elements: { Box, Button }, pending, presses }: Drawing, question: Question, index: number) {
-  const isSelected = question.options[index]?.id === selectedChoice(question, pending.given)
+/** One option: the spine in the accent when it is the one under the cursor, then its button, then the word `recommended` after the recommended label. */
+function optionRow({ elements: { Box, Button, Text }, pending, presses }: Drawing, question: Question, index: number) {
+  const option = question.options[index]
+  const isSelected = option?.id === selectedChoice(question, pending.given)
 
   return (
-    <Box borderStyle="round" borderColor={isSelected ? ACCENT : 'subtle'} borderDimColor={!isSelected} paddingX={1}>
+    <Box key={`option-row-${index}`} gap={1}>
+      <Text {...colored(isSelected ? ACCENT : undefined)}>{isSelected ? SPINE : NO_SPINE}</Text>
       <Button key={`option-${index}`} plain hotkey={String(index + 1)} label={optionLabel(question, pending.given, index)} onPress={() => presses.choose(index)} />
+      {option?.id === question.recommended && <Text italic>recommended</Text>}
     </Box>
   )
 }
@@ -150,7 +159,7 @@ function card({ elements: { Box, Button }, pending, presses }: Drawing, question
 /**
  * Draws the page of the question the stored round is on.
  *
- * From 100 body columns the question list stands to the left of the question; below, the question fills the pane. Each option is a bordered card, the chosen one's border in the accent.
+ * From 100 body columns the question list stands to the left of the question; below, the question fills the pane. Each option is a row apart from the next by a blank row: the accent spine before the one under the cursor, `●` for the chosen option and `○` for the others, and the word `recommended` after the recommended label.
  *
  * @param {Drawing} drawing - The elements, the stored round, the body columns and what a press does.
  * @param {Question} question - The question on the page.
@@ -170,7 +179,9 @@ export function drawPage(drawing: Drawing, question: Question) {
           <Text bold wrap="wrap">
             {question.title}
           </Text>
-          {question.options.map((_, index) => card(drawing, question, index))}
+          <Box flexDirection="column" gap={1}>
+            {question.options.map((_, index) => optionRow(drawing, question, index))}
+          </Box>
           <Box justifyContent="space-between" gap={BUTTON_GAP}>
             <Button key="back" variant="secondary" hotkey="p" label="← Back" onPress={() => drawing.presses.back()} />
             <Button key="accept" variant="primary" hotkey="n" label="Next →" onPress={() => drawing.presses.next()} />
@@ -191,14 +202,14 @@ function summaryRow(drawing: Drawing, question: Question, index: number) {
   const standing = isGiven || label === undefined ? '' : '(recommended)'
   const unopened = pending.opened.includes(index) ? '' : '(not opened)'
   const note = [standing, unopened].filter(part => part !== '').join(' ')
-  const { mark, tone } = isGiven ? { mark: '✓', tone: 'success' as const } : label === undefined ? { mark: '✗', tone: 'warning' as const } : { mark: '•', tone: undefined }
 
   return (
-    <Box key={`summary-${index}`} gap={1}>
-      <Text {...colored(tone)}>{mark}</Text>
-      <Text>{`${index + 1}. ${question.title} →`}</Text>
-      {label === undefined ? <Text color="warning">needs an answer</Text> : <Text color={ACCENT}>{label}</Text>}
-      {note !== '' && <Text>{note}</Text>}
+    <Box key={`summary-${index}`} gap={COLUMN_GAP}>
+      <Box width={SUMMARY_TITLE_COLUMNS}>
+        <Text>{cutAt(singleLine(question.title), SUMMARY_TITLE_COLUMNS)}</Text>
+      </Box>
+      {label === undefined ? <Text color="warning">— not answered</Text> : <Text bold>{label}</Text>}
+      {note !== '' && <Text italic>{note}</Text>}
     </Box>
   )
 }
@@ -206,7 +217,7 @@ function summaryRow(drawing: Drawing, question: Question, index: number) {
 /**
  * Draws the summary the stored round is on.
  *
- * The same header and, from 100 body columns, the same list as a page; per question its title in the default foreground and the chosen option in the accent, a missing answer in the warning color.
+ * The same header and, from 100 body columns, the same list as a page; a heading, then per question a row of two columns: its title cut to one shared width in the default foreground, and the answer in bold with a missing one in the warning color and, in italic, a note when the answer is a recommendation not chosen or the page was never opened.
  *
  * @param {Drawing} drawing - The elements, the stored round, the body columns and what a press does.
  * @returns The tree to draw in the pane.
@@ -222,12 +233,16 @@ export function drawSummary(drawing: Drawing) {
       {withList(
         drawing,
         <Box flexDirection="column" flexGrow={1}>
-          <Text bold>Summary</Text>
-          {round.questions.map((question, index) => summaryRow(drawing, question, index))}
-          {!unanswered.isComplete && <Text color="warning">{`Cannot send yet: answer ${unanswered.unanswered.join(', ')}`}</Text>}
-          <Box justifyContent="space-between" gap={BUTTON_GAP}>
-            <Button key="back" variant="secondary" hotkey="p" label="← Back" onPress={() => drawing.presses.back()} />
-            <Button key="send" variant="primary" hotkey="s" dimColor={!unanswered.isComplete} label="Send" onPress={() => drawing.presses.send()} />
+          <Box flexDirection="column" gap={1}>
+            <Text bold>Review your answers</Text>
+            <Box flexDirection="column">
+              {round.questions.map((question, index) => summaryRow(drawing, question, index))}
+              {!unanswered.isComplete && <Text color="warning">{`Cannot send yet: answer ${unanswered.unanswered.join(', ')}`}</Text>}
+            </Box>
+            <Box justifyContent="space-between" gap={BUTTON_GAP}>
+              <Button key="back" variant="secondary" hotkey="p" label="← Back" onPress={() => drawing.presses.back()} />
+              <Button key="send" variant="primary" hotkey="s" dimColor={!unanswered.isComplete} label="Send answers" onPress={() => drawing.presses.send()} />
+            </Box>
           </Box>
           {shortcutLine(Text, [['Enter', 'send'], ['←', 'back'], ['Esc', 'close']])}
         </Box>,

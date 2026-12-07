@@ -12,8 +12,9 @@ const TOOL = 'mcp__question-round__ask'
 const UNAVAILABLE = 'the question pane is unavailable here; ask in prose instead'
 const ALREADY_OPEN = 'a question round is already open; wait for its answer before asking another'
 const DEFAULT_TITLE = 'Questions'
-// Rows an option card takes: its border above and below and its label between.
-const CARD_ROWS = 3
+// Rows an option takes, and the blank row between one option and the next.
+const OPTION_ROWS = 1
+const OPTION_GAP_ROWS = 1
 // Rows the drawing puts around the content of a page and of the summary, each as the drawing places it.
 const FOCUS_LINE_ROWS = 1
 const HEADER_ROWS = 2
@@ -23,9 +24,11 @@ const TITLE_ROWS = 1
 const BUTTON_ROWS = 1
 const SHORTCUT_ROWS = 1
 const SUMMARY_HEADING_ROWS = 1
+// The blank rows between the heading, the answers with the warning under them, and the buttons of the summary.
+const SUMMARY_GAP_ROWS = 2
 const SEND_WARNING_ROWS = 1
 const PAGE_CHROME_ROWS = FOCUS_LINE_ROWS + HEADER_ROWS + HEADER_GAP_ROWS + PLACE_ROWS + TITLE_ROWS + BUTTON_ROWS + SHORTCUT_ROWS
-const SUMMARY_CHROME_ROWS = FOCUS_LINE_ROWS + HEADER_ROWS + HEADER_GAP_ROWS + SUMMARY_HEADING_ROWS + SEND_WARNING_ROWS + BUTTON_ROWS + SHORTCUT_ROWS
+const SUMMARY_CHROME_ROWS = FOCUS_LINE_ROWS + HEADER_ROWS + HEADER_GAP_ROWS + SUMMARY_HEADING_ROWS + SUMMARY_GAP_ROWS + SEND_WARNING_ROWS + BUTTON_ROWS + SHORTCUT_ROWS
 
 // What the engine puts beside a tool's own arguments.
 const RESERVED: ReadonlySet<string> = new Set(['tool', 'tool_use_id', 'agentId', 'requestMeta'])
@@ -34,7 +37,7 @@ const DESCRIPTION = [
   'Ask the owner a whole round of decisions at once in a pane, and get one answer per question.',
   'Input: { title?: string, questions: [{ id: string, title: string, options: [{ id: string, label: string }], recommended?: string }] } with at least 1 question.',
   'Ids are stable, non-empty strings: question ids are unique in the round, option ids unique within their question.',
-  'Each question has 2 to 6 options. `recommended` is the id of one of its options: the pane preselects and stars it, and Enter accepts it. A question without `recommended` starts with nothing chosen and must be answered before the owner can send.',
+  'Each question has 2 to 6 options. `recommended` is the id of one of its options: the pane preselects it and says it is recommended, and Enter accepts it. A question without `recommended` starts with nothing chosen and must be answered before the owner can send.',
   'The owner pages through the questions, chooses an option on each and sends from a summary page. A narrow terminal asks in a dialog instead: question by question, the recommended option first and starred; a round of 2 to 10 questions that all have `recommended` first offers to accept every recommendation, listed above it, or to review one by one.',
   'Result: JSON text { "cancelled": boolean, "answers": [{ "id": questionId, "choice": optionId }] } with the answers in question order.',
   '`cancelled` is true when the owner closed the pane or dismissed the dialog before finishing; `answers` then holds only the questions the owner answered.',
@@ -42,11 +45,11 @@ const DESCRIPTION = [
   'One round can be open at a time.',
 ].join(' ')
 
-/** Rows the pane asks for: the taller of the tallest page of cards and the summary, each with the focus line and the warning line it may carry. */
+/** Rows the pane asks for: the taller of the tallest page of options and the summary, each with the focus line and the warning line it may carry. */
 const paneRows = (round: Round) => {
   const mostOptions = Math.max(...round.questions.map(question => question.options.length))
 
-  return Math.max(mostOptions * CARD_ROWS + PAGE_CHROME_ROWS, round.questions.length + SUMMARY_CHROME_ROWS)
+  return Math.max(mostOptions * OPTION_ROWS + (mostOptions - 1) * OPTION_GAP_ROWS + PAGE_CHROME_ROWS, round.questions.length + SUMMARY_CHROME_ROWS)
 }
 
 // Body columns the pane asks for: the widest layout the drawing has room for. The engine docks the pane at most 45% of the terminal's columns, so the request needs no measure of the terminal.
