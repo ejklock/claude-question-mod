@@ -25,8 +25,13 @@ export type Drawing = {
   presses: Presses
 }
 
-/** The theme keys the pane draws with: the accent, an answer given, an answer missing and the secondary text. */
-type Tone = 'claude' | 'success' | 'warning' | 'subtle'
+/** The theme keys the pane colors text with: the accent, an answer given and an answer missing; no key is the terminal's default foreground. */
+type Tone = 'suggestion' | 'success' | 'warning' | undefined
+
+const ACCENT = 'suggestion'
+
+/** The color prop of a tone, and no prop at all for the default foreground. */
+const colored = (tone: Tone) => (tone === undefined ? {} : { color: tone })
 
 /** From this many body columns the question list stands beside the question. */
 const TWO_COLUMNS_FROM = 100
@@ -52,6 +57,21 @@ function optionLabel(question: Question, given: readonly Answer[], index: number
   return `${isSelected ? '●' : '○'} ${option?.label ?? ''}${option?.id === question.recommended ? ' ★' : ''}`
 }
 
+/** One line of shortcuts, each key in the accent and its word in the default foreground, the pairs apart by a dot. */
+function shortcutLine(Text: Drawing['elements']['Text'], shortcuts: ReadonlyArray<readonly [key: string, word: string]>) {
+  return (
+    <Text>
+      {shortcuts.flatMap(([key, word], index) => [
+        ...(index > 0 ? [' · '] : []),
+        <Text key={key} color={ACCENT}>
+          {key}
+        </Text>,
+        ` ${word}`,
+      ])}
+    </Text>
+  )
+}
+
 function header({ elements: { Box, Progress, Text }, pending }: Drawing) {
   const { round, given } = pending
   const answered = givenAnswers(round, given).length
@@ -60,12 +80,12 @@ function header({ elements: { Box, Progress, Text }, pending }: Drawing) {
   return (
     <Box justifyContent="space-between" gap={COLUMN_GAP}>
       {round.title !== undefined && (
-        <Text bold color="claude">
+        <Text bold color={ACCENT}>
           {round.title}
         </Text>
       )}
       <Box width={PROGRESS_COLUMNS}>
-        <Progress label="Progress" value={answered} max={total} valueText={`${answered} / ${total}`} color="claude" />
+        <Progress label="Answered" value={answered} max={total} valueText={`${answered} / ${total}`} color={ACCENT} />
       </Box>
     </Box>
   )
@@ -73,11 +93,11 @@ function header({ elements: { Box, Progress, Text }, pending }: Drawing) {
 
 /** The mark before a question in the list: the current page, an answer given, or on the summary an answer missing altogether. */
 function listMark(question: Question, index: number, pending: PendingRound): { mark: string; tone: Tone } {
-  if (index === pending.page) return { mark: '▸', tone: 'claude' }
+  if (index === pending.page) return { mark: '▸', tone: ACCENT }
   if (hasGiven(pending, question)) return { mark: '✓', tone: 'success' }
   const isMissing = pending.page === pending.round.questions.length && selectedChoice(question, pending.given) === undefined
 
-  return isMissing ? { mark: '✗', tone: 'warning' } : { mark: ' ', tone: 'subtle' }
+  return isMissing ? { mark: '✗', tone: 'warning' } : { mark: ' ', tone: undefined }
 }
 
 function list({ elements: { Box, Text }, pending }: Drawing) {
@@ -86,18 +106,18 @@ function list({ elements: { Box, Text }, pending }: Drawing) {
 
   return (
     <Box flexDirection="column" width={LIST_COLUMNS} borderStyle="round" borderColor="subtle" paddingX={1}>
-      <Text color="subtle">Questions</Text>
+      <Text>Questions</Text>
       {round.questions.map((question, index) => {
         const { mark, tone } = listMark(question, index, pending)
         const prefix = `${mark} ${index + 1} `
 
         return (
-          <Text color={tone} bold={index === page}>
+          <Text {...colored(tone)} bold={index === page}>
             {`${prefix}${cutAt(singleLine(question.title), LIST_COLUMNS - LIST_CHROME - prefix.length)}`}
           </Text>
         )
       })}
-      <Text color={isOnSummary ? 'claude' : 'subtle'} bold={isOnSummary}>
+      <Text {...colored(isOnSummary ? ACCENT : undefined)} bold={isOnSummary}>
         {`${isOnSummary ? '▸' : ' '} ${SUMMARY_ENTRY}`}
       </Text>
     </Box>
@@ -121,7 +141,7 @@ function card({ elements: { Box, Button }, pending, presses }: Drawing, question
   const isSelected = question.options[index]?.id === selectedChoice(question, pending.given)
 
   return (
-    <Box borderStyle="round" borderColor={isSelected ? 'claude' : 'subtle'} borderDimColor={!isSelected} paddingX={1}>
+    <Box borderStyle="round" borderColor={isSelected ? ACCENT : 'subtle'} borderDimColor={!isSelected} paddingX={1}>
       <Button key={`option-${index}`} plain hotkey={String(index + 1)} label={optionLabel(question, pending.given, index)} onPress={() => presses.choose(index)} />
     </Box>
   )
@@ -146,7 +166,7 @@ export function drawPage(drawing: Drawing, question: Question) {
       {withList(
         drawing,
         <Box flexDirection="column" flexGrow={1}>
-          <Text color="subtle">{`Question ${page + 1} of ${round.questions.length}`}</Text>
+          <Text>{`Question ${page + 1} of ${round.questions.length}`}</Text>
           <Text bold wrap="wrap">
             {question.title}
           </Text>
@@ -155,7 +175,7 @@ export function drawPage(drawing: Drawing, question: Question) {
             <Button key="back" variant="secondary" hotkey="p" label="← Back" onPress={() => drawing.presses.back()} />
             <Button key="accept" variant="primary" hotkey="n" label="Next →" onPress={() => drawing.presses.next()} />
           </Box>
-          <Text color="subtle">{`↑↓ choose · 1-${question.options.length} pick · Enter next · Esc close`}</Text>
+          {shortcutLine(Text, [['↑↓', 'choose'], [`1-${question.options.length}`, 'pick'], ['Enter', 'next'], ['Esc', 'close']])}
         </Box>,
       )}
     </Box>
@@ -171,14 +191,14 @@ function summaryRow(drawing: Drawing, question: Question, index: number) {
   const standing = isGiven || label === undefined ? '' : '(recommended)'
   const unopened = pending.opened.includes(index) ? '' : '(not opened)'
   const note = [standing, unopened].filter(part => part !== '').join(' ')
-  const { mark, tone } = isGiven ? { mark: '✓', tone: 'success' as const } : label === undefined ? { mark: '✗', tone: 'warning' as const } : { mark: '•', tone: 'subtle' as const }
+  const { mark, tone } = isGiven ? { mark: '✓', tone: 'success' as const } : label === undefined ? { mark: '✗', tone: 'warning' as const } : { mark: '•', tone: undefined }
 
   return (
     <Box key={`summary-${index}`} gap={1}>
-      <Text color={tone}>{mark}</Text>
-      <Text color="subtle">{`${index + 1}. ${question.title} →`}</Text>
-      {label === undefined ? <Text color="warning">needs an answer</Text> : <Text color="claude">{label}</Text>}
-      {note !== '' && <Text color="subtle">{note}</Text>}
+      <Text {...colored(tone)}>{mark}</Text>
+      <Text>{`${index + 1}. ${question.title} →`}</Text>
+      {label === undefined ? <Text color="warning">needs an answer</Text> : <Text color={ACCENT}>{label}</Text>}
+      {note !== '' && <Text>{note}</Text>}
     </Box>
   )
 }
@@ -186,7 +206,7 @@ function summaryRow(drawing: Drawing, question: Question, index: number) {
 /**
  * Draws the summary the stored round is on.
  *
- * The same header and, from 100 body columns, the same list as a page; per question its title in the secondary color and the chosen option in the accent, a missing answer in the warning color.
+ * The same header and, from 100 body columns, the same list as a page; per question its title in the default foreground and the chosen option in the accent, a missing answer in the warning color.
  *
  * @param {Drawing} drawing - The elements, the stored round, the body columns and what a press does.
  * @returns The tree to draw in the pane.
@@ -209,7 +229,7 @@ export function drawSummary(drawing: Drawing) {
             <Button key="back" variant="secondary" hotkey="p" label="← Back" onPress={() => drawing.presses.back()} />
             <Button key="send" variant="primary" hotkey="s" dimColor={!unanswered.isComplete} label="Send" onPress={() => drawing.presses.send()} />
           </Box>
-          <Text color="subtle">Enter send · ← back · Esc close</Text>
+          {shortcutLine(Text, [['Enter', 'send'], ['←', 'back'], ['Esc', 'close']])}
         </Box>,
       )}
     </Box>

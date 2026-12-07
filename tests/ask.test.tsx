@@ -1674,9 +1674,9 @@ const cardsOf = async (ui: Pane) =>
 const listOf = async (ui: Pane) =>
   (await ui.findAll({ type: 'Box' })).find(box => box.props['borderStyle'] === 'round' && !box.children.some(child => isNode(child) && child.type === 'Button'))
 
-const ACCENT = 'claude'
+const ACCENT = 'suggestion'
 /** The mod's theme keys, and the engine's own key for the track of a progress bar it draws. */
-const THEME_COLORS: readonly unknown[] = ['claude', 'success', 'warning', 'subtle', 'userMessageBackground']
+const THEME_COLORS: readonly unknown[] = ['suggestion', 'success', 'warning', 'subtle', 'userMessageBackground']
 
 /** Every color a drawn tree names, wherever a prop takes one. */
 function colorsIn(node: unknown): unknown[] {
@@ -1855,7 +1855,7 @@ test('a card keeps the hotkey digit of its option, the star of the recommended o
   await ui.unmount()
 })
 
-test('the footer holds a Back and a highlighted Next apart, and one line of shortcuts in the secondary color', async ($, on) => {
+test('the footer holds a Back and a highlighted Next apart, and one line of shortcuts', async ($, on) => {
   const { beneath, clock } = await session(on, $, 'drawn')
   const answer = ask($, ROUND)
   await clock.settle()
@@ -1867,15 +1867,114 @@ test('the footer holds a Back and a highlighted Next apart, and one line of shor
   expect(next?.props?.['label']).toBe('Next →')
   expect(next?.props?.['variant']).toBe('primary')
   expect(back?.props?.['variant']).not.toBe('primary')
-  const hint = (await ui.findAll({ type: 'Text' })).find(text => text.text.includes('Enter next'))
-  expect(hint?.props['color']).toBe('subtle')
   expect((await ui.findAll({ type: 'Text' })).filter(text => text.text.includes('Esc close'))).toHaveLength(1)
   beneath.endBy('person')
   await answer
   await ui.unmount()
 })
 
-test('the summary draws each title in the secondary color, the chosen option in the accent and a missing answer as a warning', async ($, on) => {
+/** Whether a Text is drawn in a color a person cannot read against the pane: the secondary gray, the inactive gray, or dimmed. */
+const isMuted = (props: Record<string, unknown>) => props['color'] === 'subtle' || props['color'] === 'inactive' || props['dimColor'] === true
+
+/** The Texts of a drawn pane whose whole text is `shown`. */
+const textsShowing = async (ui: Pane, shown: string) => (await ui.findAll({ type: 'Text' })).filter(text => text.text === shown)
+
+/** The runs of the Text that holds the shortcut line, as `[text, color]` pairs: a nested Text is one run, each string between them another with no color of its own. */
+async function shortcutRuns(ui: Pane, last: string) {
+  const line = (await ui.findAll({ type: 'Text' })).find(text => text.text.includes(last) && text.text.includes('Esc'))
+  const runs = (line?.children ?? []).map(child => (isNode(child) ? ([textOf(child).trim(), child.props?.['color']] as const) : ([String(child).trim(), line?.props['color']] as const)))
+
+  return { line, runs: runs.filter(([text]) => text !== '') }
+}
+
+for (const columns of [100, 80]) {
+  test(`at ${columns} body columns the page reads in the accent and the default foreground, with the question title bold and the progress labelled Answered`, async ($, on) => {
+    const { beneath, clock } = await session(on, $, 'drawn')
+    const answer = ask($, ROUND)
+    await clock.settle()
+    const ui = await drawnAt($, columns)
+    await next(ui, 1)
+
+    const colors = colorsIn(await ui.drawn())
+    expect(colors).not.toContain('claude')
+    expect(colors).toContain('suggestion')
+    expect((await textsShowing(ui, 'Release plan'))[0]?.props['color']).toBe('suggestion')
+    expect((await ui.findAll({ type: 'Box' })).filter(box => box.props['backgroundColor'] === 'suggestion').map(box => box.props['width'])).toEqual(['50%'])
+    const [title] = await textsShowing(ui, 'Which tag?')
+    expect(title?.props['bold']).toBe(true)
+    expect(isMuted(title?.props ?? {})).toBe(false)
+    const [place] = await textsShowing(ui, 'Question 2 of 2')
+    expect(isMuted(place?.props ?? {})).toBe(false)
+    const cards = await cardsOf(ui)
+    expect(cards.map(card => card.props['borderColor'] === 'suggestion')).toEqual([true, false, false])
+    expect(await shown(ui)).not.toContain('Progress')
+    expect(await shown(ui)).toContain('Answered 1 / 2')
+    beneath.endBy('person')
+    await answer
+    await ui.unmount()
+  })
+}
+
+test('the wide page draws the question list in the default foreground, the current row in the accent and the answered mark in success', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, { ...ROUND, questions: [...ROUND.questions, { id: 'q3', title: 'Which notes?', options: [{ id: 'a', label: 'Short' }, { id: 'b', label: 'Long' }] }] })
+  await clock.settle()
+  const ui = await drawnAt($, 100)
+  await next(ui, 1)
+
+  const [heading] = await textsShowing(ui, 'Questions')
+  expect(isMuted(heading?.props ?? {})).toBe(false)
+  const [answered] = await textsShowing(ui, '✓ 1 Which branch?')
+  expect(answered?.props['color']).toBe('success')
+  const [current] = await textsShowing(ui, '▸ 2 Which tag?')
+  expect(current?.props['color']).toBe('suggestion')
+  const [waiting] = await textsShowing(ui, '  3 Which notes?')
+  expect(waiting?.props['color']).toBeUndefined()
+  expect(isMuted(waiting?.props ?? {})).toBe(false)
+  const [entry] = await textsShowing(ui, '  Summary & send')
+  expect(isMuted(entry?.props ?? {})).toBe(false)
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('the page shortcut line shows each key in the accent and each word in the default foreground', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, ROUND)
+  await clock.settle()
+  const ui = await drawnAt($, 80)
+
+  const { line, runs } = await shortcutRuns(ui, 'close')
+  expect(line?.text).toBe('↑↓ choose · 1-2 pick · Enter next · Esc close')
+  const keys = runs.filter(([text]) => ['↑↓', '1-2', 'Enter', 'Esc'].includes(text))
+  expect(keys.map(([text]) => text)).toEqual(['↑↓', '1-2', 'Enter', 'Esc'])
+  for (const [, color] of keys) expect(color).toBe('suggestion')
+  const words = runs.filter(([text]) => !['↑↓', '1-2', 'Enter', 'Esc'].includes(text))
+  expect(words.length).toBeGreaterThan(0)
+  for (const [, color] of words) expect(color).toBeUndefined()
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('the summary shortcut line shows each key in the accent and each word in the default foreground', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, OPEN_ROUND)
+  await clock.settle()
+  const ui = await drawnAt($, 80)
+  await next(ui, 2)
+
+  const { line, runs } = await shortcutRuns(ui, 'close')
+  expect(line?.text).toBe('Enter send · ← back · Esc close')
+  const keys = ['Enter', '←', 'Esc']
+  expect(runs.filter(([text]) => keys.includes(text)).map(([text]) => text)).toEqual(keys)
+  for (const [text, color] of runs) expect(color, text).toBe(keys.includes(text) ? 'suggestion' : undefined)
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('the summary draws each title, note and heading in the default foreground, the chosen option in the accent and a missing answer as a warning', async ($, on) => {
   const { beneath, clock } = await session(on, $, 'drawn')
   const answer = ask($, OPEN_ROUND)
   await clock.settle()
@@ -1883,9 +1982,17 @@ test('the summary draws each title in the secondary color, the chosen option in 
   await next(ui, 2)
 
   const text = async (shownText: string) => (await ui.findAll({ type: 'Text' })).find(candidate => candidate.text === shownText)
-  expect((await text('Release'))?.props['color']).toBe('claude')
-  expect((await text('1. Which branch? →'))?.props['color']).toBe('subtle')
+  expect((await text('Release'))?.props['color']).toBe('suggestion')
+  const title = await text('1. Which branch? →')
+  expect(title?.props['color']).toBeUndefined()
+  expect(isMuted(title?.props ?? {})).toBe(false)
+  expect(isMuted((await text('(recommended)'))?.props ?? {})).toBe(false)
   expect((await text('needs an answer'))?.props['color']).toBe('warning')
+  expect((await textsShowing(ui, '✗'))[0]?.props['color']).toBe('warning')
+  expect((await textsShowing(ui, '✓'))[0]?.props['color']).toBe('success')
+  expect(colorsIn(await ui.drawn())).not.toContain('claude')
+  expect(await shown(ui)).not.toContain('Progress')
+  expect(await shown(ui)).toContain('Answered 1 / 2')
   beneath.endBy('person')
   await answer
   await ui.unmount()
