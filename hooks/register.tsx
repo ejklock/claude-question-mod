@@ -23,7 +23,7 @@ const DESCRIPTION = [
   'Input: { title?: string, questions: [{ id: string, title: string, options: [{ id: string, label: string }], recommended?: string }] } with at least 1 question.',
   'Ids are stable, non-empty strings: question ids are unique in the round, option ids unique within their question.',
   'Each question has 2 to 6 options. `recommended` is the id of one of its options: the pane preselects and stars it, and Enter accepts it. A question without `recommended` starts with nothing chosen and must be answered before the owner can send.',
-  'The owner pages through the questions, chooses an option on each and sends from a summary page. A narrow terminal asks question by question in a dialog instead, the recommended option first and starred.',
+  'The owner pages through the questions, chooses an option on each and sends from a summary page. A narrow terminal asks in a dialog instead: question by question, the recommended option first and starred; a round of 2 to 10 questions that all have `recommended` first offers to accept every recommendation, listed above it, or to review one by one.',
   'Result: JSON text { "cancelled": boolean, "answers": [{ "id": questionId, "choice": optionId }] } with the answers in question order.',
   '`cancelled` is true when the owner closed the pane or dismissed the dialog before finishing; `answers` then holds only the questions the owner answered.',
   'An invalid round returns an error naming the field, such as `questions[0].options`. When the pane is unavailable the call returns an error: ask in prose instead.',

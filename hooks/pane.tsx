@@ -223,23 +223,42 @@ function summaryRow(question: Question, index: number, pending: PendingRound): s
   return `${mark} ${index + 1}. ${question.title} → ${label ?? 'needs an answer'}${standing}${unopened}`
 }
 
-/** Draws the page or the summary the stored round is on. */
+const FOCUS_HINT = 'Click here or press ctrl+x tab to answer'
+/** Cells between the buttons of a row; a row with no gap is drawn with them touching. */
+const BUTTON_GAP = 2
+
+/**
+ * Draws the page or the summary the stored round is on.
+ *
+ * While the person has not given the pane the keyboard, a highlighted first line says how to give it the keys; the line goes once the engine reports the pane focused.
+ *
+ * @param {Host} $ - The hook's engine handle.
+ * @param {Parameters<Hook<'ui.render'>>[1]} e - The render event of the pane, its props saying whether the pane has the keyboard.
+ * @param {PendingRound} pending - The stored round.
+ * @returns The tree to draw in the pane.
+ */
 function drawRound($: Host, e: Parameters<Hook<'ui.render'>>[1], pending: PendingRound) {
   const { Box, Button, Text } = $.ui.resolve(e)
   const { round, page, given } = pending
   const question = round.questions[page]
   const heading = round.title === undefined ? '' : `${round.title} · `
   const unanswered = acceptedAnswers(round, given)
+  const focusHint = e.component !== 'Pane' || e.props.isFocused ? undefined : (
+    <Text bold inverse>
+      {FOCUS_HINT}
+    </Text>
+  )
 
   if (question === undefined) {
     return (
       <Box flexDirection="column">
+        {focusHint}
         <Text dimColor>{`${heading}Summary`}</Text>
         {round.questions.map((asked, index) => (
           <Text>{summaryRow(asked, index, pending)}</Text>
         ))}
         {!unanswered.isComplete && <Text color="red">{`Cannot send yet: answer ${unanswered.unanswered.join(', ')}`}</Text>}
-        <Box>
+        <Box gap={BUTTON_GAP}>
           <Button key="back" plain hotkey="p" label="back" onPress={() => act($, current => step(current, 'back'))} />
           <Button key="send" plain hotkey="s" dimColor={!unanswered.isComplete} label="send" onPress={() => act($, current => step(current, 'accept'))} />
         </Box>
@@ -250,6 +269,7 @@ function drawRound($: Host, e: Parameters<Hook<'ui.render'>>[1], pending: Pendin
 
   return (
     <Box flexDirection="column">
+      {focusHint}
       <Text dimColor>{`${heading}Question ${page + 1} of ${round.questions.length}`}</Text>
       <Text bold>{question.title}</Text>
       {question.options.map((option, index) => (
@@ -261,7 +281,7 @@ function drawRound($: Host, e: Parameters<Hook<'ui.render'>>[1], pending: Pendin
           onPress={() => act($, current => choose(current, index))}
         />
       ))}
-      <Box>
+      <Box gap={BUTTON_GAP}>
         <Button key="back" plain hotkey="p" label="back" onPress={() => act($, current => step(current, 'back'))} />
         <Button key="forward" plain hotkey="n" label="next" onPress={() => act($, current => step(current, 'forward'))} />
         <Button key="accept" plain hotkey="a" label="accept" onPress={() => act($, current => step(current, 'accept'))} />
