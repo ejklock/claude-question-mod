@@ -10,7 +10,6 @@ import type { PaneAction } from '../hooks/pane'
 const PLUGIN = 'question-round'
 const PANE_ID = 'question-round'
 const TOOL = 'mcp__question-round__ask'
-const READY = 'question round ready: /question'
 const UNAVAILABLE = 'the question pane is unavailable here; ask in prose instead'
 
 const PANE = {
@@ -28,7 +27,17 @@ const PANE = {
   },
 } as const
 
-type Seat = 'drawn' | 'undrawn' | 'absent'
+type Seat = 'drawn' | 'narrow'
+
+const MOST_ASKS = 20
+
+const NARROW = { isPlaced: false, reason: 'unasked below 144 columns (62 now)' } as const
+
+/** What the engine's question dialog was asked: the question, its chip and the option labels. */
+type Asked = { question: string; header: string; labels: string[] }
+
+/** What the person does in the dialog: the label or text they give, or undefined when they dismiss it. */
+type Reply = (asked: Asked, index: number) => string | undefined | Promise<string | undefined>
 
 type Seen = {
   opens: PaneOpenArgs[]
@@ -37,16 +46,38 @@ type Seen = {
   statuses: Array<string | undefined>
   tools: RegisteredToolSpec[]
   commands: string[]
+  asks: Asked[]
 }
 
-/** The engine beneath the mod: it places, keeps undrawn or refuses a pane, and ends a wait when the pane closes. */
-type Beneath = Seen & { endBy: (kind: 'person' | 'unload') => void; vanish: () => void }
+/** The engine beneath the mod: it places or leaves undrawn a pane, ends a wait when the pane closes, and answers the question dialog as the person would. */
+type Beneath = Seen & {
+  endBy: (kind: 'person' | 'unload') => void
+  vanish: () => void
+  reply: (reply: Reply) => void
+}
+
+/** Answers the engine's question dialog as the person would, noting each ask in `asks`. */
+function answerDialog(on: On, asks: Asked[], replyOf: () => Reply): void {
+  on('tool.call', { tool: 'AskUserQuestion' }, async (_, e) => {
+    const [question] = e.questions
+    if (question === undefined) return { deny: 'no question asked' }
+    const asked = { question: question.question, header: question.header, labels: question.options.map(option => option.label) }
+    asks.push(asked)
+    // A person gives up on a dialog that keeps coming back; so does this one, and a loop that never ends fails by assertion.
+    if (asks.length > MOST_ASKS) return { deny: 'the person gave up on the dialog' }
+    const given = await replyOf()(asked, asks.length - 1)
+    if (given === undefined) return { deny: 'the person dismissed the dialog' }
+
+    return { result: { questions: e.questions, answers: { [asked.question]: given } } }
+  })
+}
 
 function standIn(on: On, seat: Seat, refusal?: string, surfaces: readonly RenderSurface[] = ['terminal']): Beneath {
-  const seen: Seen = { opens: [], closes: [], toasts: [], statuses: [], tools: [], commands: [] }
+  const seen: Seen = { opens: [], closes: [], toasts: [], statuses: [], tools: [], commands: [], asks: [] }
   let isPlaced = seat === 'drawn'
   let isOpen = false
   let end: ((result: UiOpenResult) => void) | undefined
+  let replyWith: Reply = () => undefined
 
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('tool.register', (_, e) => {
@@ -76,8 +107,8 @@ function standIn(on: On, seat: Seat, refusal?: string, surfaces: readonly Render
   on('ui.open', (_, e) => {
     seen.opens.push(e)
     if (refusal !== undefined) return { deny: refusal }
-    if (seat === 'absent') return { value: { isPlaced: false, reason: 'no-surface: nothing draws' } }
     isOpen = true
+    if (seat === 'narrow') return { value: NARROW }
     if (e.wait === undefined) {
       isPlaced = true
 
@@ -96,6 +127,7 @@ function standIn(on: On, seat: Seat, refusal?: string, surfaces: readonly Render
 
     return { value: undefined }
   })
+  answerDialog(on, seen.asks, () => replyWith)
 
   return {
     ...seen,
@@ -107,6 +139,9 @@ function standIn(on: On, seat: Seat, refusal?: string, surfaces: readonly Render
     // The pane is gone from the engine's list while the call that opened it still waits.
     vanish: () => {
       isOpen = false
+    },
+    reply: reply => {
+      replyWith = reply
     },
   }
 }
@@ -127,11 +162,10 @@ const OPEN_ROUND = {
   ],
 }
 
-const QUESTION = { command: 'question', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 100 } } as const
-
 const SENT_RECOMMENDED = '{"cancelled":false,"answers":[{"id":"q1","choice":"b"},{"id":"q2","choice":"a"}]}'
 
-const ask = ($: Engine, round: object, id = 'toolu_1') => $.tool.run({ tool: TOOL, tool_use_id: id, ...round })
+/** Calls the tool as the model does; the round may be malformed on purpose, and its own `questions` replace the empty list that types the call. */
+const ask = ($: Engine, round: object, id = 'toolu_1') => $.tool.run({ tool: TOOL, tool_use_id: id, questions: [], ...round })
 
 const drawn = ($: Engine) => $.ui.mount(PANE)
 
@@ -233,8 +267,10 @@ test('a round of two questions returns the options pressed in the pane as JSON t
   const answer = ask($, ROUND)
   await clock.settle()
 
-  expect(beneath.opens).toHaveLength(1)
-  expect(beneath.opens[0]).toMatchObject({ id: PANE_ID, title: 'Release plan', wait: true })
+  expect(beneath.opens).toHaveLength(2)
+  expect(beneath.opens[0]).toMatchObject({ id: PANE_ID, title: 'Release plan' })
+  expect(beneath.opens[0]?.wait).toBeUndefined()
+  expect(beneath.opens[1]).toMatchObject({ id: PANE_ID, title: 'Release plan', wait: true })
   const ui = await drawn($)
   await ui.press({ key: 'option-1' })
   await ui.press({ key: 'accept' })
@@ -450,7 +486,7 @@ test('a second round while one is open is refused and leaves the first untouched
   await clock.settle()
 
   expect(second.deny).toMatch(/already open/)
-  expect(beneath.opens).toHaveLength(1)
+  expect(beneath.opens).toHaveLength(2)
   expect(beneath.closes).toHaveLength(0)
   expect(await shown(ui)).toContain('Which tag?')
   beneath.endBy('person')
@@ -470,81 +506,7 @@ test('a new round opens once the previous one has ended', async ($, on) => {
   beneath.endBy('person')
 
   expect(sentText(await second)).toBe('{"cancelled":true,"answers":[]}')
-  expect(beneath.opens).toHaveLength(2)
-})
-
-test('a pane that waits undrawn shows the toast and status, and /question opens it', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'undrawn')
-  const answer = ask($, ROUND)
-  await clock.settle()
-
-  expect(beneath.toasts).toEqual([READY])
-  expect(beneath.statuses).toEqual([READY])
-
-  const command = await $.command.run(QUESTION)
-  expect(command.text).not.toBe('no question round is waiting')
-  expect(beneath.opens).toHaveLength(2)
-  expect(beneath.opens[1]?.wait).toBeUndefined()
-  expect(beneath.opens[1]).toMatchObject({ id: PANE_ID, focus: true })
-  expect(beneath.statuses.at(-1)).toBeUndefined()
-
-  const ui = await drawn($)
-  await enter(ui)
-  await enter(ui)
-  await enter(ui)
-  expect(sentText(await answer)).toBe(SENT_RECOMMENDED)
-  await ui.unmount()
-})
-
-test('a round that ends while its pane waits undrawn clears the status', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'undrawn')
-  const answer = ask($, ROUND)
-  await clock.settle()
-  expect(beneath.statuses).toEqual([READY])
-
-  beneath.endBy('unload')
-
-  expect(sentText(await answer)).toBe('{"cancelled":true,"answers":[]}')
-  expect(beneath.statuses.at(-1)).toBeUndefined()
-})
-
-test('a drawn pane shows no toast and no status', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'drawn')
-  const answer = ask($, ROUND)
-  await clock.settle()
-  beneath.endBy('person')
-  await answer
-
-  expect(beneath.toasts).toEqual([])
-  expect(beneath.statuses.filter(status => status !== undefined)).toEqual([])
-})
-
-test('/question with no round waiting says so and opens nothing', async ($, on) => {
-  const { beneath } = await session(on, $, 'drawn')
-  const command = await $.command.run(QUESTION)
-
-  expect(command.text).toBe('no question round is waiting')
-  expect(beneath.opens).toHaveLength(0)
-})
-
-test('where no surface places panes the tool returns the unavailable error and leaves no round open', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'absent')
-  const result = await ask($, ROUND)
-  await clock.settle()
-
-  expect(result.deny).toBe(UNAVAILABLE)
-  expect(beneath.statuses.at(-1)).toBeUndefined()
-
-  const again = await ask($, ROUND, 'toolu_2')
-  expect(again.deny).toBe(UNAVAILABLE)
-})
-
-test('a refused open returns the unavailable error', async ($, on) => {
-  const { clock } = await session(on, $, 'drawn', 'no surface has attached')
-  const result = await ask($, ROUND)
-  await clock.settle()
-
-  expect(result.deny).toBe(UNAVAILABLE)
+  expect(beneath.opens).toHaveLength(4)
 })
 
 test('the tool is registered with the core schema and a description that states the contract', async ($, on) => {
@@ -557,7 +519,9 @@ test('the tool is registered with the core schema and a description that states 
   const description = tool?.description ?? ''
   expect(description.length).toBeLessThanOrEqual(1500)
   for (const word of ['id', '2 to 6', 'recommended', 'cancelled', 'answers', 'choice']) expect(description).toContain(word)
-  expect(beneath.commands).toEqual(['question'])
+  expect(description).not.toContain('/question')
+  expect(description).toContain('question by question')
+  expect(beneath.commands).toEqual([])
 })
 
 test('the arrow keys and Enter stand for the page actions and no other key does', () => {
@@ -713,7 +677,7 @@ test('a stored round that no call waits on does not block a new ask', async ($, 
 
   const answer = ask($, ROUND, 'toolu_new')
   await clock.settle()
-  expect(beneath.opens).toHaveLength(1)
+  expect(beneath.opens).toHaveLength(2)
   const ui = await drawn($)
   await enter(ui)
   await enter(ui)
@@ -731,7 +695,7 @@ test('a second ask while the first is still opening its pane is refused as alrea
   await clock.settle()
 
   expect((await second).deny).toMatch(/already open/)
-  expect(beneath.opens).toHaveLength(1)
+  expect(beneath.opens).toHaveLength(2)
   beneath.endBy('person')
   await first
 })
@@ -745,24 +709,20 @@ test('a second ask is refused as already open while the first waits with its pan
   const second = ask($, ROUND, 'toolu_2')
   await clock.settle()
 
-  expect(beneath.opens).toHaveLength(1)
+  expect(beneath.opens).toHaveLength(2)
   expect((await second).deny).toMatch(/already open/)
   beneath.endBy('person')
   expect(sentText(await first)).toBe('{"cancelled":true,"answers":[]}')
 })
 
 test('an answer given before the pane drops off the list still reaches the model', async ($, on) => {
-  const { beneath, clock, store } = await session(on, $, 'drawn')
+  const { beneath, clock } = await session(on, $, 'drawn')
   const answer = ask($, ROUND, 'toolu_1')
   await clock.settle()
   const ui = await drawn($)
   await enter(ui)
   beneath.vanish()
 
-  const command = await $.command.run(QUESTION)
-
-  expect(command.text).not.toBe('no question round is waiting')
-  expect(store.writes).not.toContainEqual({})
   beneath.endBy('person')
   expect(sentText(await answer)).toBe('{"cancelled":true,"answers":[{"id":"q1","choice":"b"}]}')
   await ui.unmount()
@@ -789,19 +749,6 @@ test('a refused ask leaves nothing marked as waiting, so a later stored round of
   await ui.unmount()
 })
 
-test('/question with only a stored round that no call waits on says none is waiting, opens nothing, and releases it', async ($, on) => {
-  const { beneath, clock, store } = await session(on, $, 'drawn')
-  store.leave(ROUND, 'toolu_dead')
-  await clock.settle()
-
-  const command = await $.command.run(QUESTION)
-
-  expect(command.text).toBe('no question round is waiting')
-  expect(beneath.opens).toHaveLength(0)
-  expect(store.writes).toEqual([{}])
-  expect(store.shownLeft()).toBeGreaterThan(0)
-})
-
 for (const surface of ['desktop', 'vscode', 'mobile'] as const) {
   test(`with only the ${surface} surface attached the tool returns the unavailable error and opens no pane`, async ($, on) => {
     const { beneath, clock } = await session(on, $, 'drawn', undefined, [surface])
@@ -817,7 +764,7 @@ test('with the terminal and another surface attached the round opens as before',
   const { beneath, clock } = await session(on, $, 'drawn', undefined, ['desktop', 'terminal'])
   const answer = ask($, ROUND)
   await clock.settle()
-  expect(beneath.opens).toHaveLength(1)
+  expect(beneath.opens).toHaveLength(2)
   const ui = await drawn($)
   await enter(ui)
   await enter(ui)
@@ -827,19 +774,340 @@ test('with the terminal and another surface attached the round opens as before',
   await ui.unmount()
 })
 
-test('the ready status clears once the waiting pane is drawn, without /question', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'undrawn')
-  const answer = ask($, ROUND)
-  await clock.settle()
-  expect(beneath.statuses).toEqual([READY])
+const SIX_OPTIONS: Round = {
+  title: 'Release plan',
+  questions: [{ id: 'q1', title: 'Which channel?', options: ['a', 'b', 'c', 'd', 'e', 'f'].map(id => ({ id, label: `Channel ${id.toUpperCase()}` })), recommended: 'd' }],
+}
 
-  const ui = await drawn($)
-  expect(beneath.statuses).toEqual([READY, undefined])
-  await enter(ui)
-  expect(await shown(ui)).toMatch(/question 2 of 2/i)
-  expect(beneath.statuses).toEqual([READY, undefined])
+const THREE_QUESTIONS: Round = {
+  questions: [...ROUND.questions, { id: 'q3', title: 'Which notes?', options: [{ id: 'a', label: 'Short' }, { id: 'b', label: 'Long' }] }],
+}
 
-  beneath.endBy('person')
-  await answer
+/** What this mod draws above the dialog the engine opens for `asked`, as the terminal shows it. */
+async function drawnAbove($: Engine, asked: Asked) {
+  const options = asked.labels.map(label => ({ label, description: '' }))
+  const ui = await $.ui.mount({
+    plugin: PLUGIN,
+    surface: 'terminal',
+    component: 'AskUserQuestion',
+    props: { tool: 'AskUserQuestion', questions: [{ question: asked.question, header: asked.header, options, multiSelect: false }] },
+  })
+  const rows = (await ui.findAll({ type: 'Text' })).map(text => text.text)
   await ui.unmount()
+
+  return rows
+}
+
+test('a narrow terminal asks the native dialog once per question in order and returns the recommended options', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  beneath.reply(asked => asked.labels[0])
+
+  const result = await ask($, ROUND)
+  await clock.settle()
+
+  expect(result.deny).toBeUndefined()
+  expect(sentText(result)).toBe(SENT_RECOMMENDED)
+  expect(beneath.asks.map(asked => asked.question)).toEqual(['Which branch?', 'Which tag?'])
+  expect(beneath.opens).toHaveLength(1)
+  expect(beneath.closes).toHaveLength(1)
+  expect(beneath.closes[0]).toMatchObject({ id: PANE_ID })
+  expect(beneath.toasts).toEqual([])
+  expect(beneath.statuses).toEqual([])
+})
+
+test('choosing the other option in the dialog returns that option', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  beneath.reply((asked, index) => (index === 0 ? 'a) Main' : asked.labels[0]))
+
+  const result = await ask($, ROUND)
+  await clock.settle()
+
+  expect(sentText(result)).toBe('{"cancelled":false,"answers":[{"id":"q1","choice":"a"},{"id":"q2","choice":"a"}]}')
+})
+
+test('dismissing the dialog on a later question returns a cancelled round with the answers given before it', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  beneath.reply((asked, index) => (index === 0 ? asked.labels[0] : undefined))
+
+  const result = await ask($, ROUND)
+  await clock.settle()
+
+  expect(result.deny).toBeUndefined()
+  expect(sentText(result)).toBe('{"cancelled":true,"answers":[{"id":"q1","choice":"b"}]}')
+  expect(beneath.asks).toHaveLength(2)
+})
+
+test('dismissing the first dialog returns a cancelled round with no answers', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+
+  const result = await ask($, ROUND)
+  await clock.settle()
+
+  expect(sentText(result)).toBe('{"cancelled":true,"answers":[]}')
+  expect(beneath.asks).toHaveLength(1)
+})
+
+test('a question with no recommendation lists its options in order with none marked', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  beneath.reply(asked => asked.labels[1])
+
+  const result = await ask($, OPEN_ROUND)
+  await clock.settle()
+
+  expect(beneath.asks[1]?.labels).toEqual(['a) Latest', 'b) Next'])
+  expect(sentText(result)).toBe('{"cancelled":false,"answers":[{"id":"q1","choice":"a"},{"id":"q2","choice":"b"}]}')
+})
+
+test('each dialog names its place in the chip, shows the title as the question and the recommended option first with a star', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  beneath.reply(asked => asked.labels[0])
+
+  await ask($, THREE_QUESTIONS)
+  await clock.settle()
+
+  expect(beneath.asks.map(asked => asked.header)).toEqual(['1 of 3', '2 of 3', '3 of 3'])
+  expect(beneath.asks.map(asked => asked.question)).toEqual(['Which branch?', 'Which tag?', 'Which notes?'])
+  expect(beneath.asks[0]?.labels).toEqual(['b) Release ★', 'a) Main'])
+  expect(beneath.asks[1]?.labels).toEqual(['a) Latest ★', 'b) Next', 'c) Beta'])
+  expect(beneath.asks[2]?.labels).toEqual(['a) Short', 'b) Long'])
+})
+
+test('with six options the dialog holds the recommended and the next three, and the rows above list all six', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  const seenAbove: string[][] = []
+  beneath.reply(async asked => {
+    seenAbove.push(await drawnAbove($, asked))
+
+    return asked.labels[0]
+  })
+
+  const result = await ask($, SIX_OPTIONS)
+  await clock.settle()
+
+  expect(beneath.asks[0]?.labels).toEqual(['d) Channel D ★', 'a) Channel A', 'b) Channel B', 'c) Channel C'])
+  const rows = seenAbove[0] ?? []
+  expect(rows.length).toBeLessThanOrEqual(12)
+  for (const id of ['a', 'b', 'c', 'd', 'e', 'f']) expect(rows.some(row => row.startsWith(`${id}) Channel ${id.toUpperCase()}`)), id).toBe(true)
+  expect(sentText(result)).toBe('{"cancelled":false,"answers":[{"id":"q1","choice":"d"}]}')
+})
+
+test('with five options and no recommendation the dialog holds the first four in order', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  beneath.reply(asked => asked.labels[0])
+  const five: Round = { questions: [{ id: 'q1', title: 'Pick', options: ['a', 'b', 'c', 'd', 'e'].map(id => ({ id, label: id.toUpperCase() })) }] }
+
+  await ask($, five)
+  await clock.settle()
+
+  expect(beneath.asks[0]?.labels).toEqual(['a) A', 'b) B', 'c) C', 'd) D'])
+})
+
+test('an option beyond the dialog four is answered by typing its id or its exact label under Other', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  const typed = ['e', 'Channel F']
+  beneath.reply((_, index) => typed[index])
+  const twice: Round = {
+    questions: [
+      { id: 'q1', title: 'Which channel?', options: SIX_OPTIONS.questions[0]?.options ?? [], recommended: 'd' },
+      { id: 'q2', title: 'And another?', options: SIX_OPTIONS.questions[0]?.options ?? [] },
+    ],
+  }
+
+  const result = await ask($, twice)
+  await clock.settle()
+
+  expect(sentText(result)).toBe('{"cancelled":false,"answers":[{"id":"q1","choice":"e"},{"id":"q2","choice":"f"}]}')
+})
+
+test('text that names no option asks the same question again with a line above saying so', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  const seenAbove: string[][] = []
+  const replies = ['whatever', undefined]
+  beneath.reply(async (asked, index) => {
+    seenAbove.push(await drawnAbove($, asked))
+
+    return index === 0 ? replies[0] : asked.labels[0]
+  })
+
+  const result = await ask($, aloneRound(['a', 'b'], 'b'))
+  await clock.settle()
+
+  expect(beneath.asks).toHaveLength(2)
+  expect(beneath.asks[1]).toEqual(beneath.asks[0])
+  expect(seenAbove[0]?.join('\n')).not.toMatch(/no option/i)
+  expect(seenAbove[1]?.join('\n')).toMatch(/whatever.*no option/i)
+  expect(sentText(result)).toBe('{"cancelled":false,"answers":[{"id":"q1","choice":"b"}]}')
+})
+
+test('the rows above the dialog are drawn only while this round is asking and only for its dialog', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  const other: Asked = { question: 'Another question?', header: 'Other', labels: ['Yes', 'No'] }
+  const during: Record<string, string[]> = {}
+  beneath.reply(async asked => {
+    during.own = await drawnAbove($, asked)
+    during.other = await drawnAbove($, other)
+
+    return asked.labels[0]
+  })
+  const before = await drawnAbove($, { question: 'Which channel?', header: '1 of 1', labels: ['d) Channel D ★'] })
+
+  await ask($, SIX_OPTIONS)
+  await clock.settle()
+  const after = await drawnAbove($, { question: 'Which channel?', header: '1 of 1', labels: ['d) Channel D ★'] })
+
+  expect(before).toEqual([])
+  expect(during.own?.length).toBeGreaterThan(1)
+  expect(during.other).toEqual([])
+  expect(after).toEqual([])
+})
+
+test('a hook that fails is reported with its own words and not as unavailable, and leaves no round open', async ($, on) => {
+  const { clock } = await session(on, $, 'drawn', 'boom')
+
+  const result = await ask($, ROUND)
+  await clock.settle()
+
+  expect(result.deny).toContain('boom')
+  expect(result.deny).not.toMatch(/unavailable/)
+  const again = await ask($, ROUND, 'toolu_2')
+  expect(again.deny).toContain('boom')
+  expect(again.deny).not.toMatch(/already open/)
+})
+
+test('the question command is not registered', async ($, on) => {
+  const { beneath } = await session(on, $, 'drawn')
+
+  expect(beneath.commands).toEqual([])
+})
+
+/** A round of one question per reply, each with the same two options, so a reply is the only thing that differs. */
+const twoOptionsAsked = (count: number): Round => ({
+  questions: Array.from({ length: count }, (_, index) => ({
+    id: `q${index + 1}`,
+    title: `Question ${index + 1}?`,
+    options: [{ id: 'a', label: 'Main' }, { id: 'b', label: 'Release' }],
+    recommended: 'b',
+  })),
+})
+
+const choicesOf = (result: Awaited<ReturnType<typeof ask>>) => (JSON.parse(sentText(result)) as { answers: Array<{ choice: string }> }).answers.map(answer => answer.choice)
+
+test('a typed reply answers the option its shown label, its id or its exact label names, with spaces around it ignored', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  const typed = ['a) Main', 'a', 'Main', ' a ', ' Main  ']
+  beneath.reply((_, index) => typed[index])
+
+  const result = await ask($, twoOptionsAsked(typed.length))
+  await clock.settle()
+
+  expect(choicesOf(result)).toEqual(['a', 'a', 'a', 'a', 'a'])
+  expect(beneath.asks).toHaveLength(typed.length)
+})
+
+test('a reply that is one option id and another option label is asked again until it names one option', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  const above: string[][] = []
+  const typed = ['2', '1']
+  beneath.reply(async (asked, index) => {
+    above.push(await drawnAbove($, asked))
+
+    return typed[index]
+  })
+  const crossed: Round = { questions: [{ id: 'q1', title: 'How many?', options: [{ id: '1', label: '2' }, { id: '2', label: '4' }] }] }
+
+  const result = await ask($, crossed)
+  await clock.settle()
+
+  expect(beneath.asks).toHaveLength(2)
+  expect(above[1]?.join('\n')).toMatch(/type the id/i)
+  expect(choicesOf(result)).toEqual(['1'])
+})
+
+test('a reply that is the label of two options is asked again, and a shown label is never ambiguous', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  const same: Round = { questions: [{ id: 'q1', title: 'Which one?', options: [{ id: 'a', label: 'Yes' }, { id: 'b', label: 'Yes' }], recommended: 'a' }] }
+  beneath.reply((_, index) => ['Yes', 'b'][index])
+
+  const typed = await ask($, same)
+  await clock.settle()
+
+  expect(beneath.asks).toHaveLength(2)
+  expect(choicesOf(typed)).toEqual(['b'])
+
+  const picked = beneath.asks.length
+  beneath.reply(asked => asked.labels[0])
+  const shownLabel = await ask($, same, 'toolu_2')
+  await clock.settle()
+
+  expect(beneath.asks).toHaveLength(picked + 1)
+  expect(beneath.asks[picked]?.labels).toEqual(['a) Yes ★', 'b) Yes'])
+  expect(choicesOf(shownLabel)).toEqual(['a'])
+})
+
+test('three replies that name no option end the round in an error naming the question and the answers given', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  beneath.reply((asked, index) => (index === 0 ? asked.labels[0] : 'nope'))
+
+  const result = await ask($, ROUND)
+  await clock.settle()
+
+  expect(result.deny).toContain('q2')
+  expect(result.deny).toContain('{"id":"q1","choice":"b"}')
+  expect(result.deny).not.toMatch(/cancelled/)
+  expect(result.deny).not.toMatch(/unavailable/)
+  expect(beneath.asks.filter(asked => asked.question === 'Which tag?')).toHaveLength(3)
+})
+
+test('two replies that name no option followed by a valid one answer the question', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  beneath.reply((asked, index) => (index === 0 ? asked.labels[0] : ['nope', 'still not', 'c'][index - 1]))
+
+  const result = await ask($, ROUND)
+  await clock.settle()
+
+  expect(result.deny).toBeUndefined()
+  expect(sentText(result)).toBe('{"cancelled":false,"answers":[{"id":"q1","choice":"b"},{"id":"q2","choice":"c"}]}')
+})
+
+test('a round run in the dialog leaves nothing open, whether it was answered, dismissed or ended in an error', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  beneath.reply(asked => asked.labels[0])
+  expect(sentText(await ask($, ROUND, 'toolu_1'))).toBe(SENT_RECOMMENDED)
+  await clock.settle()
+
+  beneath.reply(() => undefined)
+  expect(sentText(await ask($, ROUND, 'toolu_2'))).toBe('{"cancelled":true,"answers":[]}')
+  await clock.settle()
+
+  beneath.reply(() => 'nope')
+  expect((await ask($, ROUND, 'toolu_3')).deny).toContain('q1')
+  await clock.settle()
+
+  beneath.reply(asked => asked.labels[0])
+  const last = await ask($, ROUND, 'toolu_4')
+  expect(last.deny).toBeUndefined()
+  expect(sentText(last)).toBe(SENT_RECOMMENDED)
+})
+
+test('the rows above the dialog hold one line each when the title or a label has line breaks', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  const above: string[][] = []
+  beneath.reply(async asked => {
+    above.push(await drawnAbove($, asked))
+
+    return asked.labels[0]
+  })
+  const broken: Round = {
+    title: 'Release\n\nplan',
+    questions: [{ id: 'q1', title: 'Which channel?', options: ['a', 'b', 'c', 'd', 'e', 'f'].map(id => ({ id, label: `Channel\n${id.toUpperCase()}` })), recommended: 'd' }],
+  }
+
+  await ask($, broken)
+  await clock.settle()
+
+  const rows = above[0] ?? []
+  expect(rows.length).toBeLessThanOrEqual(12)
+  expect(rows.some(row => row.includes('\n'))).toBe(false)
+  expect(rows).toContain('Release plan')
+  expect(rows).toContain('a) Channel A')
 })

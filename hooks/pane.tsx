@@ -205,46 +205,6 @@ export async function takeRound($: Host, callId: string): Promise<PendingRound |
   return taken
 }
 
-/**
- * The round that is waiting on its pane, if any; a stored round that was abandoned is released and counts as none.
- *
- * @param {Host} $ - The hook's engine handle.
- * @returns {Promise<PendingRound | undefined>} The stored round and what was done on it.
- */
-export async function openRound($: Host): Promise<PendingRound | undefined> {
-  const { current } = await read($, pendingRound)
-  if (current === undefined) return undefined
-  if (!isAbandoned(current, await isPaneOpen($))) return current
-  await takeRound($, current.callId)
-
-  return undefined
-}
-
-let isReadyShown = false
-
-/**
- * Tells the owner a round waits on a pane that is not drawn.
- *
- * @param {Host} $ - The hook's engine handle.
- * @param {string} text - The line for the toast and the status.
- */
-export function announceReady($: Host, text: string): void {
-  isReadyShown = true
-  $.ui.toast(text)
-  $.ui.status(text)
-}
-
-/**
- * Clears the status that announced a waiting round.
- *
- * @param {Host} $ - The hook's engine handle.
- * @returns {Promise<void>} Settles once the status is cleared.
- */
-export async function clearReady($: Host): Promise<void> {
-  isReadyShown = false
-  await $.ui.status(undefined)
-}
-
 function optionLabel(question: Question, given: readonly Answer[], index: number): string {
   const option = question.options[index]
   const isSelected = option?.id === selectedChoice(question, given)
@@ -322,7 +282,6 @@ export function registerPane(on: On): void {
     if (e.surface !== 'terminal') return next(e)
     const { current } = await read($, pendingRound)
     if (current === undefined) return next(e)
-    if (isReadyShown) await clearReady($)
 
     return drawRound($, e, current)
   })
