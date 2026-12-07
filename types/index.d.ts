@@ -1,0 +1,29 @@
+/** One option of a stored question. */
+export type StoredOption = { id: string; label: string }
+
+/** One question of a stored round, as the model asked it. */
+export type StoredQuestion = { id: string; title: string; options: StoredOption[]; recommended?: string }
+
+/** The option the owner chose or accepted for one question. */
+export type StoredAnswer = { id: string; choice: string }
+
+/** The round the pane is paging through and what the owner has done on it. */
+export type PendingRound = {
+  /** The tool call that holds the round open. */
+  callId: string
+  round: { title?: string; questions: StoredQuestion[] }
+  /** The page shown: a question's index, or the number of questions for the summary. */
+  page: number
+  /** The options the owner chose or accepted, one per question at most. */
+  given: StoredAnswer[]
+  /** The pages shown at least once. */
+  opened: number[]
+  /** Present once the owner sent the round from the summary. */
+  isSending?: true
+}
+
+declare module 'claude-code' {
+  interface PluginState {
+    'question-round': { pending: Shaped<{ current?: PendingRound }> }
+  }
+}

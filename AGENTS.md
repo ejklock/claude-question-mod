@@ -10,6 +10,7 @@ Start at the [Constitution](docs/constitution.md); the contract is [ADR 0001](do
 | Task | Command |
 |---|---|
 | Validate manifest and hooks module | `claude plugin validate .` |
+| Test the mod | `claude plugin test .` |
 | Gate | `se-gates check` |
 | Docs gate | `living-docs check` |
 

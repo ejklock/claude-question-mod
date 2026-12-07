@@ -21,12 +21,17 @@ The walking skeleton: the model calls `mcp__question-round__ask` with a round, a
 
 ### Decision
 
-- Notes, "other", skip and cancel are 0003; this skeleton returns `choice` answers only, and a closed pane returns `cancelled: true` with the choices made so far, since a wait must always end.
+- Notes, "other", skip and cancel are 0003; this skeleton returns `choice` answers only, and a closed pane returns `cancelled: true` with the choices made so far, since a wait must always end. Changes: none.
+- An answer counts as given once the owner chose an option on its page or pressed Enter there, or sent from the summary with the page's preselected recommendation standing; a question with no `recommended` and no choice blocks sending, and the summary names it, so the result never carries an answer the owner did not give (constitution, Non-negotiables). A key or arrow that leaves the selection where it was records nothing. Changes: A2.
+- A5 is the session's manual smoke in herdr, not the coder's slice. Changes: none.
+- The test kit cannot raise `ui.key` (claude-code.d.ts `EventCalls['ui']` has no `key`; `$.ui.key` is not a function under `claude plugin test`), so the pane's key handling is a pure function tested by unit tests, and the hook's registered matcher and deferred act are proved by the herdr smoke in A5. Not taken: Buttons with `hotkey`, which take no Enter or arrow keys. Changes: none.
+- A claimed round whose pane is gone and whose call is not in flight in this module instance is stale: a new `ask` takes it over and `/question` answers that no round is waiting. Changes: none.
+- TypeBox reaches the mod as a pinned devDependency bundled by esbuild into one committed `core/vendor/typebox.mjs`, checked in CI against a fresh build, as `claude-mermaid-render` bundles its renderer (owner, 2026-12-07; ADR 0002). Not taken: the whole published build copied (1,102 files, 4.7 MB); dropping TypeBox for a validator of our own. Changes: none.
 
 ### Acceptance
 
 - A1: a round of two questions returns `{ cancelled: false, answers: [{ id, choice }, ...] }` with the options pressed in the pane. Proof: `claude plugin test .`.
-- A2: Enter on every page and on the summary returns each question's recommended option. Proof: `claude plugin test .`.
+- A2: Enter on every page and on the summary returns each question's recommended option; a question with no recommendation and no choice blocks sending and the summary names it. Proof: `claude plugin test .`.
 - A3: closing the pane before sending returns `cancelled: true` with the choices made so far. Proof: `claude plugin test .`.
 - A4: an invalid round (one option, a duplicate id, a `recommended` naming no option) returns an error naming the field. Proof: `claude plugin test .`.
 - A5: in herdr at 140 columns, the first call shows the toast and status, `/question` opens the pane, and later calls open it by themselves at 110 columns or more within 1 s. Proof: a manual smoke recorded in Outcome.

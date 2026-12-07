@@ -15,9 +15,9 @@ The question tool is wanted in Claude Code first and in pi second, and the owner
 
 ## Decision
 
-We will keep a harness-neutral TypeScript core in `core/` (the round's schema, its validation, the answer shape and the checks a schema cannot express: unique ids, `recommended` naming an option) that every adapter imports, with the Claude Code adapter in `hooks/` and the pi adapter in `pi/`. The round's schema is written once with TypeBox: `Type.Object(...)` is the JSON Schema the model reads, `Static<>` gives the types and `Value.Errors` validates. The Claude Code mod carries TypeBox's runtime copied under `core/vendor/`, as `claude-mermaid-render` carries `mermaid.js`.
+We will keep a harness-neutral TypeScript core in `core/` (the round's schema, its validation, the answer shape and the checks a schema cannot express: unique ids, `recommended` naming an option) that every adapter imports, with the Claude Code adapter in `hooks/` and the pi adapter in `pi/`. The round's schema is written once with TypeBox: `Type.Object(...)` is the JSON Schema the model reads, `Static<>` gives the types and `Value.Errors` validates. A hooks module imports only files of the plugin and an installed plugin runs without `npm install`, so the Claude Code mod carries TypeBox as `claude-mermaid-render` carries `mermaid.js`: `typebox` is a pinned devDependency, a build script bundles only what the core imports into one committed `core/vendor/typebox.mjs` with esbuild, and CI fails when that bundle differs from a fresh build (owner, 2026-12-07). Copying the whole published build (1,102 files, 4.7 MB) was tried in issue 0001 and dropped.
 
-If the Claude Code mod cannot load the vendored TypeBox (issue 0001 proves it first), the schema becomes a plain JSON Schema `const` with types from `json-schema-to-ts` (`FromSchema`, types only) and a small validator of our own, which pi wraps with `Type.Unsafe`; this ADR is then edited in place.
+If the Claude Code mod cannot load the bundled TypeBox, the schema becomes a plain JSON Schema `const` with types from `json-schema-to-ts` (`FromSchema`, types only) and a small validator of our own, which pi wraps with `Type.Unsafe`; this ADR is then edited in place.
 
 Rejected: Claude Code only, and one repository per harness (owner, se-configs 0261); a Rust core compiled to WebAssembly, loaded by `$.wasm.compile` and pi's `WebAssembly`, at the cost of a cargo and wasm-bindgen build and a versioned artifact (owner, se-configs 0261); Ajv compiled standalone at build time, which adds a build step and generated code in the repository.
 
@@ -28,7 +28,7 @@ Rejected: Claude Code only, and one repository per harness (owner, se-configs 02
 - pi gets the schema natively; its adapter is UI and wiring only.
 
 **Harder / accepted trade-offs:**
-- A vendored copy of TypeBox to refresh by hand in the Claude Code mod.
+- A build step (esbuild) and a committed bundle to rebuild when the pinned TypeBox version changes.
 - The core may import nothing harness-specific: no `claude-code` and no pi types.
 
 **Follow-ups:**
