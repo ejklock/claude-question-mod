@@ -122,7 +122,7 @@ function columnsAt(characters: readonly string[], index: number): number {
  * @param {number} room - The columns the text may take.
  * @returns {string} The text itself when it fits, else its start in whole characters followed by the ellipsis.
  */
-function cutAt(text: string, room: number): string {
+export function cutAt(text: string, room: number): string {
   const characters = [...text]
   const widths = characters.map((_, index) => columnsAt(characters, index))
   if (widths.reduce((total, width) => total + width, 0) <= room) return text

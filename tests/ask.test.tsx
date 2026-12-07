@@ -6,6 +6,7 @@ import { acceptedAnswers, givenAnswers, roundSchema, selectedChoice } from '../c
 import type { Question, Round } from '../core/round'
 import { keyAction, paneKeyAction, startPending, step } from '../hooks/pane'
 import type { PaneAction } from '../hooks/pane'
+import type { PendingRound } from '../types'
 
 const PLUGIN = 'question-round'
 const PANE_ID = 'question-round'
@@ -175,16 +176,17 @@ type Pane = Awaited<ReturnType<typeof drawn>>
 const STORED = { plugin: PLUGIN, key: 'pending' } as const
 
 /** Where the store stands for a test: a round a reload left behind, and what the mod has written since. */
-type Store = { leave: (round: Round, callId: string) => void; writes: unknown[]; shownLeft: () => number }
+type Store = { leave: (round: Round, callId: string) => void; leaveState: (pending: PendingRound) => void; writes: unknown[]; shownLeft: () => number }
 
 /** Stands in the store a reload keeps: reads show the left round, where none is held, until the mod first writes, and every write is noted. */
 function reachStore(on: On): Store {
   let left: unknown
   let shown = 0
-  const store: Store = { leave: () => undefined, writes: [], shownLeft: () => shown }
-  store.leave = (round, callId) => {
-    left = { shape: 'pending-1', value: { current: startPending(round, callId) } }
+  const store: Store = { leave: () => undefined, leaveState: () => undefined, writes: [], shownLeft: () => shown }
+  store.leaveState = pending => {
+    left = { shape: 'pending-1', value: { current: pending } }
   }
+  store.leave = (round, callId) => store.leaveState(startPending(round, callId))
   on('state.get', STORED, async (_, e, next) => {
     const result = await next(e)
     if (left === undefined || result.value === undefined) return result
@@ -215,7 +217,30 @@ const sentText = (result: Awaited<ReturnType<typeof ask>>) => {
 
 const shown = async (ui: Pane) => (await ui.findAll({ type: 'Text' })).map(text => text.text).join('\n')
 
+/** The mounted pane the tests below read: what it drew, as the engine's tree holds it. */
+type Node = { type?: string; props?: Record<string, unknown>; children?: unknown[] }
+
+const isNode = (value: unknown): value is Node => typeof value === 'object' && value !== null
+
+/** Every string an element shows, descendants included, joined by a space. */
+const textOf = (node: unknown): string => {
+  if (typeof node === 'string') return node
+  if (!isNode(node)) return ''
+  const label = node.type === 'Button' && typeof node.props?.['label'] === 'string' ? [node.props['label']] : []
+
+  return [...label, ...(node.children ?? []).map(textOf)].join(' ')
+}
+
+/** The summary's row Boxes, each as the one line it reads. */
+const summaryRows = async (ui: Pane) =>
+  (await ui.findAll({ type: 'Box' })).filter(box => box.key?.startsWith('summary-') === true).map(box => textOf(box))
+
 const optionLabels = async (ui: Pane) => (await ui.findAll({ type: 'Button' })).filter(button => button.key?.startsWith('option-')).map(button => button.text)
+
+/** Presses the Next button `times` over: each page accepts its option and moves on, and the last page reaches the summary. */
+async function next(ui: Pane, times = 1) {
+  for (let press = 0; press < times; press += 1) await ui.press({ key: 'accept' })
+}
 
 /** Loads the mod in a session on the terminal, with the engine's seat for panes given. */
 async function session(on: On, $: Engine, seat: Seat, refusal?: string, surfaces?: readonly RenderSurface[]) {
@@ -302,7 +327,7 @@ test('ids that look like numbers or carry spaces come back verbatim', async ($, 
   await ui.unmount()
 })
 
-test('paging back from the first page stays on it, and forward from the last page reaches the summary', async ($, on) => {
+test('paging back from the first page stays on it, and next from the last page reaches the summary', async ($, on) => {
   const { beneath, clock } = await session(on, $, 'drawn')
   const answer = ask($, ROUND)
   await clock.settle()
@@ -310,9 +335,9 @@ test('paging back from the first page stays on it, and forward from the last pag
 
   await ui.press({ key: 'back' })
   expect(await shown(ui)).toMatch(/question 1 of 2/i)
-  await ui.press({ key: 'forward' })
+  await next(ui)
   expect(await shown(ui)).toMatch(/question 2 of 2/i)
-  await ui.press({ key: 'forward' })
+  await next(ui)
   expect(await shown(ui)).toMatch(/summary/i)
   await ui.press({ key: 'back' })
   expect(await shown(ui)).toMatch(/question 2 of 2/i)
@@ -390,19 +415,19 @@ test('a question with no recommendation and no choice blocks sending until it is
 })
 
 test('the summary lists every answer and marks pages never opened, and sending counts their recommendation', async ($, on) => {
-  const { clock } = await session(on, $, 'drawn')
+  const { clock, store } = await session(on, $, 'drawn')
+  store.leaveState(step(startPending(ROUND, 'toolu_1'), 'summary'))
   const answer = ask($, ROUND)
   await clock.settle()
   const ui = await drawn($)
 
-  await ui.press({ key: 'summary' })
-  const summary = await shown(ui)
-  expect(summary).toContain('Which branch?')
-  expect(summary).toContain('Release')
-  expect(summary).toContain('Which tag?')
-  expect(summary).toContain('Latest')
-  expect(summary).toMatch(/Which tag\?.*not opened/)
-  expect(summary).not.toMatch(/Which branch\?.*not opened/)
+  const [branch, tag] = await summaryRows(ui)
+  expect(branch).toContain('Which branch?')
+  expect(branch).toContain('Release')
+  expect(tag).toContain('Which tag?')
+  expect(tag).toContain('Latest')
+  expect(tag).toMatch(/not opened/)
+  expect(branch).not.toMatch(/not opened/)
   await enter(ui)
 
   expect(sentText(await answer)).toBe(SENT_RECOMMENDED)
@@ -410,19 +435,15 @@ test('the summary lists every answer and marks pages never opened, and sending c
 })
 
 test('a page shown but not accepted stays marked as a standing recommendation on the summary', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'drawn')
-  const answer = ask($, ROUND)
-  await clock.settle()
+  const { store } = await session(on, $, 'drawn')
+  store.leaveState(step(step(startPending(ROUND, 'toolu_1'), 'accept'), 'forward'))
   const ui = await drawn($)
 
-  await ui.press({ key: 'accept' })
-  await ui.press({ key: 'forward' })
-  const summary = await shown(ui)
-  expect(summary).toMatch(/Which branch\?.*Release(?!.*recommended)/)
-  expect(summary).toMatch(/Which tag\?.*Latest.*\(recommended\)/)
-  expect(summary).not.toMatch(/not opened/)
-  beneath.endBy('person')
-  await answer
+  const [branch, tag] = await summaryRows(ui)
+  expect(branch).toMatch(/Which branch\?.*Release/)
+  expect(branch).not.toContain('recommended')
+  expect(tag).toMatch(/Which tag\?.*Latest.*\(recommended\)/)
+  expect(`${branch} ${tag}`).not.toMatch(/not opened/)
   await ui.unmount()
 })
 
@@ -439,13 +460,13 @@ test('closing the pane before sending returns the answers given so far, and not 
   await ui.unmount()
 })
 
-test('a choice made on a page counts as given when the pane is closed on that page', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'drawn')
+test('a choice made on a page reached without accepting the one before counts as given when the pane is closed on it', async ($, on) => {
+  const { beneath, clock, store } = await session(on, $, 'drawn')
+  store.leaveState(step(startPending(ROUND, 'toolu_1'), 'forward'))
   const answer = ask($, ROUND)
   await clock.settle()
   const ui = await drawn($)
 
-  await ui.press({ key: 'forward' })
   await ui.press({ key: 'option-1' })
   beneath.endBy('person')
 
@@ -1403,7 +1424,7 @@ test('the pane draws each option of a long round whole and the summary draws eac
     expect(labels[index]).toContain(option.label)
   }
   expect(await shown(ui)).toContain(longText('first'))
-  await ui.press({ key: 'summary' })
+  await next(ui, 2)
   const summary = await shown(ui)
   expect(summary).toContain(longText('first'))
   expect(summary).toContain(longText('second'))
@@ -1580,7 +1601,7 @@ test('a page drawn while the pane lacks the keyboard starts with the line that s
   const first = await firstText(ui)
   expect(first?.text).toBe(FOCUS_LINE)
   expect(isHighlighted(first?.props ?? {})).toBe(true)
-  expect((await ui.findAll({ type: 'Text' }))[1]?.text).toBe('Release plan · Question 1 of 2')
+  expect((await ui.findAll({ type: 'Text' }))[1]?.text).toBe('Release plan')
   beneath.endBy('person')
   await answer
   await ui.unmount()
@@ -1592,7 +1613,7 @@ test('a page drawn while the pane has the keyboard carries no such line and star
   await clock.settle()
   const ui = await drawnWithKeys($, true)
 
-  expect((await firstText(ui))?.text).toBe('Release plan · Question 1 of 2')
+  expect((await firstText(ui))?.text).toBe('Release plan')
   expect(await shown(ui)).not.toContain(FOCUS_LINE)
   beneath.endBy('person')
   await answer
@@ -1604,16 +1625,16 @@ test('the summary of a pane that lacks the keyboard starts with the same line, a
   const answer = ask($, ROUND)
   await clock.settle()
   const lacking = await drawnWithKeys($, false)
-  await lacking.press({ key: 'summary' })
+  await next(lacking, 2)
 
   const first = await firstText(lacking)
   expect(first?.text).toBe(FOCUS_LINE)
   expect(isHighlighted(first?.props ?? {})).toBe(true)
-  expect((await lacking.findAll({ type: 'Text' }))[1]?.text).toBe('Release plan · Summary')
+  expect((await lacking.findAll({ type: 'Text' }))[1]?.text).toBe('Release plan')
   await lacking.unmount()
 
   const holding = await drawnWithKeys($, true)
-  expect((await firstText(holding))?.text).toBe('Release plan · Summary')
+  expect((await firstText(holding))?.text).toBe('Release plan')
   expect(await shown(holding)).not.toContain(FOCUS_LINE)
   beneath.endBy('person')
   await answer
@@ -1628,8 +1649,8 @@ test('the buttons of a page and of the summary are drawn at least two cells apar
 
   const pageRows = await buttonRows(ui)
   expect(pageRows).toHaveLength(1)
-  expect(pageRows[0]?.children).toHaveLength(4)
-  await ui.press({ key: 'summary' })
+  expect(pageRows[0]?.children).toHaveLength(2)
+  await next(ui, 2)
   const summaryRows = await buttonRows(ui)
   expect(summaryRows).toHaveLength(1)
   expect(summaryRows[0]?.children).toHaveLength(2)
@@ -1640,4 +1661,346 @@ test('the buttons of a page and of the summary are drawn at least two cells apar
   beneath.endBy('person')
   await answer
   await ui.unmount()
+})
+
+/** The pane as the engine draws it at a body width, with or without the keyboard. */
+const drawnAt = ($: Engine, bodyColumns: number, isFocused = true) => $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns, isFocused } })
+
+/** The bordered Boxes of the pane that hold a button: the option cards. */
+const cardsOf = async (ui: Pane) =>
+  (await ui.findAll({ type: 'Box' })).filter(box => box.props['borderStyle'] === 'round' && box.children.some(child => isNode(child) && child.type === 'Button'))
+
+/** The bordered Box of the pane that holds no button: the question list. */
+const listOf = async (ui: Pane) =>
+  (await ui.findAll({ type: 'Box' })).find(box => box.props['borderStyle'] === 'round' && !box.children.some(child => isNode(child) && child.type === 'Button'))
+
+const ACCENT = 'claude'
+/** The mod's theme keys, and the engine's own key for the track of a progress bar it draws. */
+const THEME_COLORS: readonly unknown[] = ['claude', 'success', 'warning', 'subtle', 'userMessageBackground']
+
+/** Every color a drawn tree names, wherever a prop takes one. */
+function colorsIn(node: unknown): unknown[] {
+  if (!isNode(node)) return []
+  const own = Object.entries(node.props ?? {}).filter(([name]) => /color$/i.test(name) && !/^(dimColor|borderDimColor)$/.test(name)).map(([, value]) => value)
+
+  return [...own, ...(node.children ?? []).flatMap(colorsIn)]
+}
+
+const LONG_TITLE_ROUND: Round = {
+  title: 'Release plan',
+  questions: [
+    { id: 'q1', title: longText('title'), options: [{ id: 'a', label: 'Main' }, { id: 'b', label: 'Release' }], recommended: 'b' },
+    { id: 'q2', title: 'Which tag?', options: [{ id: 'a', label: 'Latest' }, { id: 'b', label: 'Next' }] },
+  ],
+}
+
+const THREE_OPEN: Round = {
+  title: 'Smoke do pane',
+  questions: [
+    { id: 'q1', title: 'Which branch?', options: [{ id: 'a', label: 'Main' }, { id: 'b', label: 'Release' }] },
+    { id: 'q2', title: 'Which tag?', options: [{ id: 'a', label: 'Latest' }, { id: 'b', label: 'Next' }] },
+    { id: 'q3', title: 'Which notes?', options: [{ id: 'a', label: 'Short' }, { id: 'b', label: 'Long' }] },
+  ],
+}
+
+test('from 100 body columns the question list stands beside the question, marking the answered, the current and the summary', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, THREE_OPEN)
+  await clock.settle()
+  const ui = await drawnAt($, 100)
+  await ui.press({ key: 'option-0' })
+  await ui.press({ key: 'accept' })
+
+  const texts = (await ui.findAll({ type: 'Text' })).map(text => text.text)
+  expect(texts).toContain('Questions')
+  expect(texts).toContain('✓ 1 Which branch?')
+  expect(texts).toContain('▸ 2 Which tag?')
+  expect(texts).toContain('  3 Which notes?')
+  expect(texts).toContain('  Summary & send')
+  expect(texts).toContain('Which tag?')
+  const list = await listOf(ui)
+  const row = (await ui.findAll({ type: 'Box' })).find(box => box.children.some(child => isNode(child) && child.props?.['borderStyle'] === 'round' && textOf(child).includes('Questions')))
+  expect(list).toBeDefined()
+  expect(row?.props['flexDirection']).not.toBe('column')
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('below 100 body columns the page is one column with no question list', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, THREE_OPEN)
+  await clock.settle()
+  const ui = await drawnAt($, 99)
+
+  expect(await listOf(ui)).toBeUndefined()
+  const texts = (await ui.findAll({ type: 'Text' })).map(text => text.text)
+  expect(texts).not.toContain('Questions')
+  expect(texts.some(text => text.includes('Summary & send'))).toBe(false)
+  expect(texts).toContain('Which branch?')
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('the summary draws the same list from 100 body columns and none below', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, THREE_OPEN)
+  await clock.settle()
+  const wide = await drawnAt($, 100)
+  await next(wide, 3)
+
+  expect(await listOf(wide)).toBeDefined()
+  expect((await wide.findAll({ type: 'Text' })).map(text => text.text)).toContain('▸ Summary & send')
+  await wide.unmount()
+  const narrow = await drawnAt($, 99)
+  expect(await listOf(narrow)).toBeUndefined()
+  expect(await shown(narrow)).toMatch(/summary/i)
+  beneath.endBy('person')
+  await answer
+  await narrow.unmount()
+})
+
+test('the header shows the round title and the progress of the answers given, and still the progress with no title', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, THREE_OPEN)
+  await clock.settle()
+  const ui = await drawnAt($, 80)
+
+  expect(await shown(ui)).toContain('Smoke do pane')
+  expect(await shown(ui)).toContain('0 / 3')
+  await ui.press({ key: 'option-1' })
+  expect(await shown(ui)).toContain('1 / 3')
+  const fills = (await ui.findAll({ type: 'Box' })).filter(box => box.props['backgroundColor'] === ACCENT)
+  expect(fills.map(fill => fill.props['width'])).toEqual(['33%'])
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+
+  const second = ask($, { questions: THREE_OPEN.questions }, 'toolu_2')
+  await clock.settle()
+  const untitled = await drawnAt($, 80)
+  expect(await shown(untitled)).toContain('0 / 3')
+  expect((await untitled.findAll({ type: 'Text' }))[0]?.text).not.toBe('Smoke do pane')
+  beneath.endBy('person')
+  await second
+  await untitled.unmount()
+})
+
+test('a 300-character question title is cut in the list to its width and drawn whole beside it', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, LONG_TITLE_ROUND)
+  await clock.settle()
+  const ui = await drawnAt($, 100)
+
+  const texts = (await ui.findAll({ type: 'Text' })).map(text => text.text)
+  const entry = texts.find(text => text.startsWith('▸ 1 title'))
+  expect(entry?.endsWith('…')).toBe(true)
+  const list = await listOf(ui)
+  const room = Number(list?.props['width']) - 2 - 2 * Number(list?.props['paddingX'])
+  expect([...(entry ?? '')].length).toBeLessThanOrEqual(room)
+  expect(texts).toContain(longText('title'))
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('the focus line still comes first while the pane lacks the keyboard in the wide layout, and is gone once it has it', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, ROUND)
+  await clock.settle()
+  const lacking = await drawnAt($, 120, false)
+  expect((await firstText(lacking))?.text).toBe(FOCUS_LINE)
+  await lacking.unmount()
+  const holding = await drawnAt($, 120, true)
+  expect((await firstText(holding))?.text).toBe('Release plan')
+  expect(await shown(holding)).not.toContain(FOCUS_LINE)
+  beneath.endBy('person')
+  await answer
+  await holding.unmount()
+})
+
+for (const columns of [100, 80]) {
+  test(`every option is a bordered card drawn whole at ${columns} body columns, the chosen one's border in the accent`, async ($, on) => {
+    const { beneath, clock } = await session(on, $, 'drawn')
+    const answer = ask($, LONG_ROUND)
+    await clock.settle()
+    const ui = await drawnAt($, columns)
+
+    const cards = await cardsOf(ui)
+    expect(cards).toHaveLength(6)
+    for (const [index, option] of LONG_OPTIONS.entries()) expect(textOf(cards[index])).toContain(option.label)
+    expect(cards.map(card => card.props['borderColor'] === ACCENT)).toEqual([false, false, false, true, false, false])
+    await ui.press({ key: 'option-0' })
+    expect((await cardsOf(ui)).map(card => card.props['borderColor'] === ACCENT)).toEqual([true, false, false, false, false, false])
+    beneath.endBy('person')
+    await answer
+    await ui.unmount()
+  })
+}
+
+test('a card keeps the hotkey digit of its option, the star of the recommended one, and its press chooses the option', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, OPEN_ROUND)
+  await clock.settle()
+  const ui = await drawnAt($, 80)
+
+  const buttons = (await ui.findAll({ type: 'Button' })).filter(button => button.key?.startsWith('option-'))
+  expect(buttons.map(button => button.props['hotkey'])).toEqual(['1', '2'])
+  expect(buttons.map(button => button.text.includes('★'))).toEqual([false, true])
+  await ui.press({ key: 'option-0' })
+  expect((await optionLabels(ui))[0]).toContain('●')
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('the footer holds a Back and a highlighted Next apart, and one line of shortcuts in the secondary color', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, ROUND)
+  await clock.settle()
+  const ui = await drawnAt($, 80)
+
+  const [row] = await buttonRows(ui)
+  const [back, next] = (row?.children ?? []).filter(isNode)
+  expect(back?.props?.['label']).toBe('← Back')
+  expect(next?.props?.['label']).toBe('Next →')
+  expect(next?.props?.['variant']).toBe('primary')
+  expect(back?.props?.['variant']).not.toBe('primary')
+  const hint = (await ui.findAll({ type: 'Text' })).find(text => text.text.includes('Enter next'))
+  expect(hint?.props['color']).toBe('subtle')
+  expect((await ui.findAll({ type: 'Text' })).filter(text => text.text.includes('Esc close'))).toHaveLength(1)
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('the summary draws each title in the secondary color, the chosen option in the accent and a missing answer as a warning', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, OPEN_ROUND)
+  await clock.settle()
+  const ui = await drawnAt($, 80)
+  await next(ui, 2)
+
+  const text = async (shownText: string) => (await ui.findAll({ type: 'Text' })).find(candidate => candidate.text === shownText)
+  expect((await text('Release'))?.props['color']).toBe('claude')
+  expect((await text('1. Which branch? →'))?.props['color']).toBe('subtle')
+  expect((await text('needs an answer'))?.props['color']).toBe('warning')
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('no color but a theme key is drawn on a page, on the summary, or in the wide layout', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, OPEN_ROUND)
+  await clock.settle()
+  const ui = await drawnAt($, 120)
+  const seen: unknown[] = []
+  seen.push(...colorsIn(await ui.drawn()))
+  await next(ui, 2)
+  seen.push(...colorsIn(await ui.drawn()))
+  await ui.unmount()
+  const narrow = await drawnAt($, 80)
+  seen.push(...colorsIn(await narrow.drawn()))
+
+  expect(seen.length).toBeGreaterThan(0)
+  for (const color of seen) expect(THEME_COLORS, `color ${String(color)}`).toContain(color)
+  beneath.endBy('person')
+  await answer
+  await narrow.unmount()
+})
+
+/**
+ * The terminal rows a drawn tree takes, one per text or button and none for a wrapped line: a column adds its children and the gaps between them, a row is as tall as its tallest child, a border adds two rows.
+ *
+ * Only what the pane draws is counted here: it sets no padding above or below, and the engine's progress bar is a column of a text and a one-row track.
+ */
+function rowsDrawn(node: unknown): number {
+  if (!isNode(node)) return typeof node === 'string' ? 1 : 0
+  if (node.type !== 'Box') return 1
+  const children = (node.children ?? []).filter(child => child !== undefined && child !== null && child !== false)
+  const heights = children.map(rowsDrawn)
+  const border = node.props?.['borderStyle'] === undefined ? 0 : 2
+  const height = node.props?.['height']
+  if (typeof height === 'number') return height + border
+  const gap = Number(node.props?.['gap'] ?? 0)
+  const inside = node.props?.['flexDirection'] === 'column' ? heights.reduce((total, rows) => total + rows, 0) + gap * Math.max(0, heights.length - 1) : Math.max(0, ...heights)
+
+  return inside + border
+}
+
+const twoOptions = [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }]
+const sixOptions = ['a', 'b', 'c', 'd', 'e', 'f'].map(id => ({ id, label: `Option ${id}` }))
+
+/** The rows the open asked for and the rows the pane drew once the round reached its page, for a pane that has or lacks the keyboard. */
+async function askedAndDrawn($: Engine, on: On, round: Round, options: { isFocused: boolean; presses: number }) {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, round)
+  await clock.settle()
+  const ui = await drawnAt($, 80, options.isFocused)
+  await next(ui, options.presses)
+  const drawnRows = rowsDrawn(await ui.drawn())
+  const asked = beneath.opens[0]?.rows ?? 0
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+
+  return { asked, drawnRows }
+}
+
+test('a two-option page without the keyboard asks for exactly the rows it draws, focus line included', async ($, on) => {
+  const { asked, drawnRows } = await askedAndDrawn($, on, { questions: [{ id: 'q1', title: 'Pick', options: twoOptions }] }, { isFocused: false, presses: 0 })
+
+  expect(drawnRows).toBeGreaterThan(0)
+  expect(asked).toBe(drawnRows)
+})
+
+test('a two-option page with the keyboard asks for at least the rows it draws', async ($, on) => {
+  const { asked, drawnRows } = await askedAndDrawn($, on, { questions: [{ id: 'q1', title: 'Pick', options: twoOptions }] }, { isFocused: true, presses: 0 })
+
+  expect(asked).toBeGreaterThanOrEqual(drawnRows)
+})
+
+test('a six-option page without the keyboard asks for at least the rows it draws', async ($, on) => {
+  const full: Round = { questions: ['q1', 'q2', 'q3'].map(id => ({ id, title: `Question ${id}`, options: sixOptions })) }
+  const { asked, drawnRows } = await askedAndDrawn($, on, full, { isFocused: false, presses: 0 })
+
+  expect(drawnRows).toBeGreaterThanOrEqual(6 * 3)
+  expect(asked).toBeGreaterThanOrEqual(drawnRows)
+})
+
+test('a summary of ten questions with one unanswered and no keyboard asks for at least the rows it draws, the warning line included', async ($, on) => {
+  const questions = Array.from({ length: 10 }, (_, index) => ({
+    id: `q${index}`,
+    title: `Question ${index}`,
+    options: twoOptions,
+    ...(index === 4 ? {} : { recommended: 'a' }),
+  }))
+  const { asked, drawnRows } = await askedAndDrawn($, on, { questions }, { isFocused: false, presses: 10 })
+
+  expect(drawnRows).toBeGreaterThanOrEqual(10 + 1 + 1)
+  expect(asked).toBeGreaterThanOrEqual(drawnRows)
+})
+
+test('both opens of a round ask for 120 body columns beside the rows, and a pane left undrawn still runs the dialog', async ($, on) => {
+  const drawnSession = await session(on, $, 'drawn')
+  const answer = ask($, ROUND)
+  await drawnSession.clock.settle()
+  expect(drawnSession.beneath.opens.map(open => open.columns)).toEqual([120, 120])
+  expect(drawnSession.beneath.opens.every(open => open.rows !== undefined)).toBe(true)
+  drawnSession.beneath.endBy('person')
+  await answer
+})
+
+test('a round whose pane is left undrawn asks for the columns once and is answered in the dialog', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  beneath.reply(asked => asked.labels[0])
+  const result = ask($, ROUND)
+  await clock.settle()
+  const answered = await result
+
+  expect(beneath.opens[0]?.columns).toBe(120)
+  expect(beneath.asks.length).toBeGreaterThan(0)
+  expect(sentText(answered)).toContain('"cancelled":false')
 })

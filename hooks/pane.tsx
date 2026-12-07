@@ -4,6 +4,8 @@ import type { ClientKeyEvent, Hook, On } from 'claude-code'
 import { acceptedAnswers, selectedChoice } from '../core/round'
 import type { Answer, Question, Round } from '../core/round'
 import type { PendingRound } from '../types'
+import { drawPage, drawSummary } from './draw'
+import type { Presses } from './draw'
 
 type Host = Parameters<Hook<'ui.render'>>[0]
 
@@ -205,89 +207,40 @@ export async function takeRound($: Host, callId: string): Promise<PendingRound |
   return taken
 }
 
-function optionLabel(question: Question, given: readonly Answer[], index: number): string {
-  const option = question.options[index]
-  const isSelected = option?.id === selectedChoice(question, given)
-
-  return `${isSelected ? '●' : '○'} ${option?.label ?? ''}${option?.id === question.recommended ? ' ★' : ''}`
-}
-
-function summaryRow(question: Question, index: number, pending: PendingRound): string {
-  const choice = selectedChoice(question, pending.given)
-  const label = question.options.find(option => option.id === choice)?.label
-  const isGiven = pending.given.some(answer => answer.id === question.id)
-  const mark = isGiven ? '✓' : label === undefined ? '✗' : '•'
-  const standing = isGiven || label === undefined ? '' : ' (recommended)'
-  const unopened = pending.opened.includes(index) ? '' : ' (not opened)'
-
-  return `${mark} ${index + 1}. ${question.title} → ${label ?? 'needs an answer'}${standing}${unopened}`
-}
-
 const FOCUS_HINT = 'Click here or press ctrl+x tab to answer'
-/** Cells between the buttons of a row; a row with no gap is drawn with them touching. */
-const BUTTON_GAP = 2
 
 /**
  * Draws the page or the summary the stored round is on.
  *
- * While the person has not given the pane the keyboard, a highlighted first line says how to give it the keys; the line goes once the engine reports the pane focused.
+ * While the person has not given the pane the keyboard, a highlighted first line says how to give it the keys; the line goes once the engine reports the pane focused. The columns come from this very render event, so a resize redraws the layout.
  *
  * @param {Host} $ - The hook's engine handle.
- * @param {Parameters<Hook<'ui.render'>>[1]} e - The render event of the pane, its props saying whether the pane has the keyboard.
+ * @param {Parameters<Hook<'ui.render'>>[1]} e - The render event of the pane, its props saying whether the pane has the keyboard and how many columns its body has.
  * @param {PendingRound} pending - The stored round.
  * @returns The tree to draw in the pane.
  */
 function drawRound($: Host, e: Parameters<Hook<'ui.render'>>[1], pending: PendingRound) {
-  const { Box, Button, Text } = $.ui.resolve(e)
-  const { round, page, given } = pending
-  const question = round.questions[page]
-  const heading = round.title === undefined ? '' : `${round.title} · `
-  const unanswered = acceptedAnswers(round, given)
+  const elements = $.ui.resolve(e)
+  const { Box, Text } = elements
+  const question = pending.round.questions[pending.page]
+  const columns = e.component === 'Pane' ? e.props.bodyColumns : 0
+  const presses: Presses = {
+    choose: index => act($, current => choose(current, index)),
+    back: () => act($, current => step(current, 'back')),
+    next: () => act($, current => step(current, 'accept')),
+    send: () => act($, current => step(current, 'accept')),
+  }
+  const drawing = { elements, pending, columns, presses }
   const focusHint = e.component !== 'Pane' || e.props.isFocused ? undefined : (
     <Text bold inverse>
       {FOCUS_HINT}
     </Text>
   )
 
-  if (question === undefined) {
-    return (
-      <Box flexDirection="column">
-        {focusHint}
-        <Text dimColor>{`${heading}Summary`}</Text>
-        {round.questions.map((asked, index) => (
-          <Text>{summaryRow(asked, index, pending)}</Text>
-        ))}
-        {!unanswered.isComplete && <Text color="red">{`Cannot send yet: answer ${unanswered.unanswered.join(', ')}`}</Text>}
-        <Box gap={BUTTON_GAP}>
-          <Button key="back" plain hotkey="p" label="back" onPress={() => act($, current => step(current, 'back'))} />
-          <Button key="send" plain hotkey="s" dimColor={!unanswered.isComplete} label="send" onPress={() => act($, current => step(current, 'accept'))} />
-        </Box>
-        <Text dimColor>Enter send · ← back · Esc close</Text>
-      </Box>
-    )
-  }
-
   return (
     <Box flexDirection="column">
       {focusHint}
-      <Text dimColor>{`${heading}Question ${page + 1} of ${round.questions.length}`}</Text>
-      <Text bold>{question.title}</Text>
-      {question.options.map((option, index) => (
-        <Button
-          key={`option-${index}`}
-          plain
-          hotkey={String(index + 1)}
-          label={optionLabel(question, given, index)}
-          onPress={() => act($, current => choose(current, index))}
-        />
-      ))}
-      <Box gap={BUTTON_GAP}>
-        <Button key="back" plain hotkey="p" label="back" onPress={() => act($, current => step(current, 'back'))} />
-        <Button key="forward" plain hotkey="n" label="next" onPress={() => act($, current => step(current, 'forward'))} />
-        <Button key="accept" plain hotkey="a" label="accept" onPress={() => act($, current => step(current, 'accept'))} />
-        <Button key="summary" plain hotkey="g" label="summary" onPress={() => act($, current => step(current, 'summary'))} />
-      </Box>
-      <Text dimColor>↑/↓ choose · Enter accept · ←/→ page · End summary · Esc close</Text>
+      {question === undefined ? drawSummary(drawing) : drawPage(drawing, question)}
     </Box>
   )
 }

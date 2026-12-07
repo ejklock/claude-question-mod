@@ -12,8 +12,20 @@ const TOOL = 'mcp__question-round__ask'
 const UNAVAILABLE = 'the question pane is unavailable here; ask in prose instead'
 const ALREADY_OPEN = 'a question round is already open; wait for its answer before asking another'
 const DEFAULT_TITLE = 'Questions'
-// Rows for the page title, the heading, the six options a question can hold, the buttons and the hint.
-const PAGE_ROWS = 12
+// Rows an option card takes: its border above and below and its label between.
+const CARD_ROWS = 3
+// Rows the drawing puts around the content of a page and of the summary, each as the drawing places it.
+const FOCUS_LINE_ROWS = 1
+const HEADER_ROWS = 2
+const HEADER_GAP_ROWS = 1
+const PLACE_ROWS = 1
+const TITLE_ROWS = 1
+const BUTTON_ROWS = 1
+const SHORTCUT_ROWS = 1
+const SUMMARY_HEADING_ROWS = 1
+const SEND_WARNING_ROWS = 1
+const PAGE_CHROME_ROWS = FOCUS_LINE_ROWS + HEADER_ROWS + HEADER_GAP_ROWS + PLACE_ROWS + TITLE_ROWS + BUTTON_ROWS + SHORTCUT_ROWS
+const SUMMARY_CHROME_ROWS = FOCUS_LINE_ROWS + HEADER_ROWS + HEADER_GAP_ROWS + SUMMARY_HEADING_ROWS + SEND_WARNING_ROWS + BUTTON_ROWS + SHORTCUT_ROWS
 
 // What the engine puts beside a tool's own arguments.
 const RESERVED: ReadonlySet<string> = new Set(['tool', 'tool_use_id', 'agentId', 'requestMeta'])
@@ -30,8 +42,15 @@ const DESCRIPTION = [
   'One round can be open at a time.',
 ].join(' ')
 
-/** Rows the pane asks for: the taller of a page and the summary. */
-const paneRows = (round: Round) => Math.max(PAGE_ROWS, round.questions.length + 5)
+/** Rows the pane asks for: the taller of the tallest page of cards and the summary, each with the focus line and the warning line it may carry. */
+const paneRows = (round: Round) => {
+  const mostOptions = Math.max(...round.questions.map(question => question.options.length))
+
+  return Math.max(mostOptions * CARD_ROWS + PAGE_CHROME_ROWS, round.questions.length + SUMMARY_CHROME_ROWS)
+}
+
+// Body columns the pane asks for: the widest layout the drawing has room for. The engine docks the pane at most 45% of the terminal's columns, so the request needs no measure of the terminal.
+const PANE_COLUMNS = 120
 
 const openArgs = (round: Round) => ({
   id: PANE_ID,
@@ -39,6 +58,7 @@ const openArgs = (round: Round) => ({
   focus: true,
   closeOnEscape: true,
   rows: paneRows(round),
+  columns: PANE_COLUMNS,
 }) as const
 
 // A plugin tool's result must be text, a list or nothing: the engine refuses an object (seen live in 2.1.335).
