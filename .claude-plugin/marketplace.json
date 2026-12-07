@@ -1,0 +1,19 @@
+{
+  "name": "question-round",
+  "owner": {
+    "name": "Klock Tecnologia",
+    "email": "neto.nemesis@gmail.com"
+  },
+  "metadata": {
+    "description": "A question tool whose pane shows a whole round of decisions and returns one answer per question."
+  },
+  "plugins": [
+    {
+      "name": "question-round",
+      "source": "./",
+      "description": "A question tool whose pane shows a whole round of decisions and returns one answer per question.",
+      "category": "productivity",
+      "tags": ["question", "interview", "pane"]
+    }
+  ]
+}

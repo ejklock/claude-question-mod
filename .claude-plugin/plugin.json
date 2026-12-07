@@ -1,0 +1,14 @@
+{
+  "name": "question-round",
+  "version": "0.0.1",
+  "description": "A question tool whose pane shows a whole round of decisions and returns one answer per question.",
+  "author": {
+    "name": "Klock Tecnologia",
+    "email": "neto.nemesis@gmail.com",
+    "url": "https://github.com/ejklock"
+  },
+  "homepage": "https://github.com/ejklock/claude-question-mod",
+  "repository": "https://github.com/ejklock/claude-question-mod",
+  "license": "MIT",
+  "keywords": ["question", "interview", "decisions", "pane", "terminal"]
+}

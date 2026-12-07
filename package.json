@@ -1,0 +1,18 @@
+{
+  "name": "claude-question-mod",
+  "version": "0.0.1",
+  "description": "A question tool whose pane shows a whole round of decisions and returns one answer per question.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "validate": "claude plugin validate .",
+    "test": "claude plugin test ."
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}
