@@ -41,10 +41,12 @@ const openArgs = (round: Round) => ({
   rows: paneRows(round),
 }) as const
 
-const outcome = (result: RoundResult) => ({
-  result,
-  content: [{ type: 'text', text: resultText(result) }],
-}) as const
+// A plugin tool's result must be text, a list or nothing: the engine refuses an object (seen live in 2.1.335).
+const outcome = (result: RoundResult) => {
+  const text = resultText(result)
+
+  return { result: text, content: [{ type: 'text', text }] } as const
+}
 
 /** What the owner gave once the pane is gone: the round sent from the summary, or what was answered before it closed. */
 function resultOf(round: Round, held: PendingRound | undefined): RoundResult {

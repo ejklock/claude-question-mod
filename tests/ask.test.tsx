@@ -815,6 +815,17 @@ test('a narrow terminal asks the native dialog once per question in order and re
   expect(beneath.statuses).toEqual([])
 })
 
+test('the tool answers with the JSON text as its result, the only shape the engine accepts for a plugin tool', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  beneath.reply(asked => asked.labels[0])
+
+  const result = await ask($, ROUND)
+  await clock.settle()
+
+  expect('result' in result ? result.result : undefined).toBe(SENT_RECOMMENDED)
+  expect(sentText(result)).toBe(SENT_RECOMMENDED)
+})
+
 test('choosing the other option in the dialog returns that option', async ($, on) => {
   const { beneath, clock } = await session(on, $, 'narrow')
   beneath.reply((asked, index) => (index === 0 ? 'a) Main' : asked.labels[0]))
