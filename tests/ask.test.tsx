@@ -2,9 +2,9 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { ClientKeyEvent, On, PaneCloseInput, PaneOpenArgs, RegisteredToolSpec, RenderSurface, UiOpenResult } from 'claude-code'
 
-import { acceptedAnswers, givenAnswers, roundSchema, selectedChoice } from '../core/round'
-import type { Question, Round } from '../core/round'
-import { keyAction, paneKeyAction, startPending, step } from '../hooks/pane'
+import { acceptedAnswers, givenAnswers, roundSchema } from '../core/round'
+import type { Round } from '../core/round'
+import { choose, keyAction, paneKeyAction, startPending, step } from '../hooks/pane'
 import type { PaneAction } from '../hooks/pane'
 import type { PendingRound } from '../types'
 
@@ -298,9 +298,7 @@ test('a round of two questions returns the options pressed in the pane as JSON t
   expect(beneath.opens[1]).toMatchObject({ id: PANE_ID, title: 'Release plan', wait: true })
   const ui = await drawn($)
   await ui.press({ key: 'option-1' })
-  await ui.press({ key: 'accept' })
   await ui.press({ key: 'option-0' })
-  await ui.press({ key: 'accept' })
   await ui.press({ key: 'send' })
 
   expect(sentText(await answer)).toBe(SENT_RECOMMENDED)
@@ -318,9 +316,7 @@ test('ids that look like numbers or carry spaces come back verbatim', async ($, 
   await clock.settle()
   const ui = await drawn($)
   await ui.press({ key: 'option-1' })
-  await ui.press({ key: 'accept' })
   await ui.press({ key: 'option-0' })
-  await ui.press({ key: 'accept' })
   await ui.press({ key: 'send' })
 
   expect(sentText(await answer)).toBe('{"cancelled":false,"answers":[{"id":"1","choice":"2"},{"id":"a b","choice":"x y"}]}')
@@ -382,33 +378,6 @@ test('Enter on every page and on the summary sends each recommended option', asy
   await enter(ui)
   await enter(ui)
   expect(await shown(ui)).toMatch(/review your answers/i)
-  await enter(ui)
-
-  expect(sentText(await answer)).toBe(SENT_RECOMMENDED)
-  await ui.unmount()
-})
-
-test('a question with no recommendation and no choice blocks sending until it is answered', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'drawn')
-  const answer = ask($, OPEN_ROUND)
-  await clock.settle()
-  const ui = await drawn($)
-
-  await enter(ui)
-  await enter(ui)
-  const summary = await shown(ui)
-  expect(summary).toMatch(/review your answers/i)
-  expect(summary).toContain('Which tag?')
-  expect(summary).toContain('— not answered')
-
-  await enter(ui)
-  expect(beneath.closes).toHaveLength(0)
-  expect(await shown(ui)).toMatch(/review your answers/i)
-
-  await ui.press({ key: 'back' })
-  await ui.press({ key: 'option-0' })
-  await enter(ui)
-  expect(await shown(ui)).not.toContain('— not answered')
   await enter(ui)
 
   expect(sentText(await answer)).toBe(SENT_RECOMMENDED)
@@ -573,39 +542,6 @@ test('paging forward from the summary and back from the first page stays in rang
   expect(pending.page).toBe(0)
 })
 
-test('the up and down actions choose an option and stop at the first and the last', () => {
-  const round: Round = {
-    questions: [
-      { id: 'q1', title: 'Pick', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }, { id: 'c', label: 'C' }] },
-      { id: 'q2', title: 'Pick again', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }], recommended: 'b' },
-    ],
-  }
-  const choiceOf = (pending: ReturnType<typeof startPending>, id: string) => pending.given.find(answer => answer.id === id)?.choice
-  let pending = startPending(round, 'toolu_1')
-
-  expect(choiceOf(pending, 'q1')).toBeUndefined()
-  pending = step(pending, 'previous-option')
-  expect(choiceOf(pending, 'q1')).toBe('c')
-  pending = step(pending, 'previous-option')
-  pending = step(pending, 'previous-option')
-  pending = step(pending, 'previous-option')
-  expect(choiceOf(pending, 'q1')).toBe('a')
-  pending = step(pending, 'next-option')
-  pending = step(pending, 'next-option')
-  pending = step(pending, 'next-option')
-  pending = step(pending, 'next-option')
-  expect(choiceOf(pending, 'q1')).toBe('c')
-
-  pending = step(pending, 'accept')
-  expect(pending.page).toBe(1)
-  expect(choiceOf(pending, 'q2')).toBeUndefined()
-  expect(selectedChoice(round.questions[1] as Question, pending.given)).toBe('b')
-  pending = step(pending, 'next-option')
-  expect(choiceOf(pending, 'q2')).toBeUndefined()
-  pending = step(pending, 'previous-option')
-  expect(choiceOf(pending, 'q2')).toBe('a')
-})
-
 const KEYED_ROUND: Round = {
   questions: [
     { id: 'q1', title: 'Which branch?', options: [{ id: 'a', label: 'Main' }, { id: 'b', label: 'Release' }, { id: 'c', label: 'Hotfix' }], recommended: 'a' },
@@ -679,20 +615,166 @@ test('the right arrow stops at the summary and the left arrow at the first page'
   expect(pages(['right', 'right', 'right', 'left'])).toBe(1)
 })
 
-test('a move that leaves the selection where it was records nothing, and a move that changes it records the new option', () => {
-  const givenAfter = (round: Round, keys: string[]) => {
-    const pending = pressed(round, keys.map(key => ({ key })))
+const keysOf = (...names: string[]): ClientKeyEvent[] => names.map(key => ({ key }))
 
-    return givenAnswers(pending.round, pending.given)
-  }
+const THREE_OPTIONS = aloneRound(['a', 'b', 'c'])
+const THREE_OPTIONS_RECOMMENDED = aloneRound(['a', 'b', 'c'], 'b')
 
-  expect(givenAfter(aloneRound(['a', 'b'], 'b'), ['down']), 'down on the last option that is the recommendation').toEqual([])
-  expect(givenAfter(aloneRound(['a', 'b'], 'a'), ['up']), 'up on the first option that is the recommendation').toEqual([])
-  expect(givenAfter(aloneRound(['a', 'b', 'c'], 'a'), ['down']), 'down from a recommendation that is not last').toEqual([{ id: 'q1', choice: 'b' }])
-  expect(givenAfter(aloneRound(['a', 'b', 'c']), ['down']), 'down with nothing chosen').toEqual([{ id: 'q1', choice: 'a' }])
-  expect(givenAfter(aloneRound(['a', 'b', 'c']), ['up']), 'up with nothing chosen').toEqual([{ id: 'q1', choice: 'c' }])
-  expect(givenAfter(aloneRound(['a', 'b']), ['up', 'down', 'down']), 'down past the last option once chosen').toEqual([{ id: 'q1', choice: 'b' }])
+/** Two questions of three options each: the first with no recommendation, the second recommending `b`. */
+const TWO_PAGES: Round = {
+  questions: [
+    { id: 'q1', title: 'Which branch?', options: [{ id: 'a', label: 'Main' }, { id: 'b', label: 'Release' }, { id: 'c', label: 'Hotfix' }] },
+    { id: 'q2', title: 'Which tag?', options: [{ id: 'a', label: 'Latest' }, { id: 'b', label: 'Next' }, { id: 'c', label: 'Beta' }], recommended: 'b' },
+  ],
+}
+
+/** What the keys leave of the round: the page shown and the answers the owner gave. */
+const afterKeys = (round: Round, keys: string[]) => {
+  const pending = pressed(round, keysOf(...keys))
+
+  return { page: pending.page, given: givenAnswers(pending.round, pending.given) }
+}
+
+test('the up and down arrows choose nothing, so a round with no recommendation stays unsendable', () => {
+  const moved = pressed(THREE_OPTIONS, keysOf('down', 'down', 'up', 'up', 'up'))
+
+  expect(moved.given).toEqual([])
+  expect(sendable(moved)).toBeUndefined()
+  expect(pressed(THREE_OPTIONS_RECOMMENDED, keysOf('down', 'up', 'up')).given).toEqual([])
 })
+
+test('Enter picks the option under the cursor and opens the next page, with and without a recommendation', () => {
+  expect(afterKeys(TWO_PAGES, ['return'])).toEqual({ page: 1, given: [{ id: 'q1', choice: 'a' }] })
+  expect(afterKeys(TWO_PAGES, ['down', 'down', 'return'])).toEqual({ page: 1, given: [{ id: 'q1', choice: 'c' }] })
+  expect(afterKeys(TWO_PAGES, ['return', 'return'])).toEqual({ page: 2, given: [{ id: 'q1', choice: 'a' }, { id: 'q2', choice: 'b' }] })
+  expect(afterKeys(TWO_PAGES, ['return', 'down', 'return'])).toEqual({ page: 2, given: [{ id: 'q1', choice: 'a' }, { id: 'q2', choice: 'c' }] })
+})
+
+test('the right arrow and End move on without choosing', () => {
+  expect(afterKeys(TWO_PAGES, ['right'])).toEqual({ page: 1, given: [] })
+  expect(afterKeys(TWO_PAGES, ['right', 'right'])).toEqual({ page: 2, given: [] })
+  expect(afterKeys(TWO_PAGES, ['end'])).toEqual({ page: 2, given: [] })
+})
+
+test('pressing an option gives it and opens the next page, the summary after the last question, and an index past the options changes nothing', () => {
+  const start = startPending(TWO_PAGES, 'toolu_1')
+  const first = choose(start, 2)
+
+  expect(first.page).toBe(1)
+  expect(givenAnswers(first.round, first.given)).toEqual([{ id: 'q1', choice: 'c' }])
+  const last = choose(first, 0)
+  expect(last.page).toBe(2)
+  expect(givenAnswers(last.round, last.given)).toEqual([{ id: 'q1', choice: 'c' }, { id: 'q2', choice: 'a' }])
+  expect(choose(start, 3)).toEqual(start)
+  expect(choose(last, 0)).toEqual(last)
+})
+
+test('Enter on the summary of a round with a blank question does not send, and sends once every question is answered', () => {
+  expect(pressed(OPEN_ROUND, keysOf('return', 'right', 'return')).isSending).toBeUndefined()
+  expect(pressed(OPEN_ROUND, keysOf('end', 'return')).isSending).toBeUndefined()
+  expect(pressed(OPEN_ROUND, keysOf('return', 'return', 'return')).isSending).toBe(true)
+})
+
+/** Draws the round as a reload leaves it, and reads the option the spine stands on and the options marked chosen, by position. */
+async function pageStanding($: Engine, on: On, left: PendingRound) {
+  const { beneath, clock, store } = await session(on, $, 'drawn')
+  store.leaveState(left)
+  const answer = ask($, left.round)
+  await clock.settle()
+  const ui = await drawnAt($, 120)
+  const spine = (await spinesOf(ui)).findIndex(([text]) => text === '▌')
+  const marks = (await buttonLabelsOf(ui)).flatMap((label, index) => (label.startsWith('●') ? [index] : []))
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+
+  return { spine, marks }
+}
+
+/** A round stored by the code that kept no cursor: the page's own start option stands for it. */
+const STORED_WITHOUT_CURSOR: PendingRound = { callId: 'toolu_1', round: THREE_OPTIONS_RECOMMENDED, page: 0, given: [], opened: [0] }
+
+const cursorCases: Array<{ name: string; left: () => PendingRound; spine: number; marks: number[] }> = [
+  { name: 'a page with no recommendation opens with the spine on the first option and no option chosen', left: () => startPending(THREE_OPTIONS, 'toolu_1'), spine: 0, marks: [] },
+  { name: 'down on a page with no recommendation moves the spine and still chooses no option', left: () => pressed(THREE_OPTIONS, keysOf('down')), spine: 1, marks: [] },
+  { name: 'down at the last option leaves the spine where it was', left: () => pressed(THREE_OPTIONS, keysOf('down', 'down', 'down', 'down')), spine: 2, marks: [] },
+  { name: 'up at the first option leaves the spine where it was', left: () => pressed(THREE_OPTIONS, keysOf('up', 'up')), spine: 0, marks: [] },
+  { name: 'a page with a recommendation opens with the spine and the chosen mark on it', left: () => startPending(THREE_OPTIONS_RECOMMENDED, 'toolu_1'), spine: 1, marks: [1] },
+  { name: 'down on a page with a recommendation moves the spine while the chosen mark stays on the recommendation', left: () => pressed(THREE_OPTIONS_RECOMMENDED, keysOf('down')), spine: 2, marks: [1] },
+  { name: 'up past the recommendation moves the spine to the first option while the chosen mark stays', left: () => pressed(THREE_OPTIONS_RECOMMENDED, keysOf('up', 'up')), spine: 0, marks: [1] },
+  { name: 'reopening an answered question puts the spine on the option chosen', left: () => pressed(TWO_PAGES, keysOf('down', 'down', 'return', 'left')), spine: 2, marks: [2] },
+  { name: 'reopening a recommended question answered with another option puts the spine on that option', left: () => pressed(TWO_PAGES, keysOf('return', 'up', 'return', 'left')), spine: 0, marks: [0] },
+  { name: 'going back from a summary reached with the right arrow puts the spine on the recommendation of the last question', left: () => pressed(TWO_PAGES, keysOf('right', 'right', 'left')), spine: 1, marks: [1] },
+  { name: 'a stored round with no cursor draws the spine on the page start option', left: () => STORED_WITHOUT_CURSOR, spine: 1, marks: [1] },
+  { name: 'a stored round with no cursor moves from the page start option and chooses nothing', left: () => step(STORED_WITHOUT_CURSOR, 'next-option'), spine: 2, marks: [1] },
+]
+
+for (const { name, left, spine, marks } of cursorCases) {
+  test(name, async ($, on) => {
+    expect(await pageStanding($, on, left())).toEqual({ spine, marks })
+  })
+}
+
+test('pressing an option button picks it and opens the next page, and on the last question the summary, which then sends both answers', async ($, on) => {
+  const { clock } = await session(on, $, 'drawn')
+  const answer = ask($, OPEN_ROUND)
+  await clock.settle()
+  const ui = await drawnAt($, 80)
+
+  await ui.press({ key: 'option-0' })
+  expect(await shown(ui)).toContain('Which tag?')
+  expect(await shown(ui)).toContain('Answered 1 / 2')
+  await ui.press({ key: 'option-1' })
+  expect(await shown(ui)).toMatch(/review your answers/i)
+  const [branch, tag] = await summaryRows(ui)
+  expect(branch).toContain('Main')
+  expect(tag).toContain('Next')
+  await ui.press({ key: 'send' })
+
+  expect(sentText(await answer)).toBe('{"cancelled":false,"answers":[{"id":"q1","choice":"a"},{"id":"q2","choice":"b"}]}')
+  await ui.unmount()
+})
+
+test('Next picks the option under the cursor, not the recommendation, as Enter does', async ($, on) => {
+  const { clock, store } = await session(on, $, 'drawn')
+  store.leaveState(pressed(OPEN_ROUND, keysOf('up')))
+  const answer = ask($, OPEN_ROUND)
+  await clock.settle()
+  const ui = await drawnAt($, 80)
+
+  await next(ui, 2)
+  const [branch, tag] = await summaryRows(ui)
+  expect(branch).toContain('Main')
+  expect(tag).toContain('Latest')
+  await ui.press({ key: 'send' })
+
+  expect(sentText(await answer)).toBe('{"cancelled":false,"answers":[{"id":"q1","choice":"a"},{"id":"q2","choice":"a"}]}')
+  await ui.unmount()
+})
+
+for (const left of [['return', 'right'], ['end']]) {
+  test(`a last question left blank with ${left.at(-1)} shows as not answered and refuses Send until a digit picks it, then sends every answer in order`, async ($, on) => {
+    const { beneath, clock, store } = await session(on, $, 'drawn')
+    store.leaveState(pressed(OPEN_ROUND, keysOf(...left)))
+    const answer = ask($, OPEN_ROUND)
+    await clock.settle()
+    const ui = await drawnAt($, 80)
+
+    expect(await shown(ui)).toContain('— not answered')
+    expect(await shown(ui)).toContain('Cannot send yet')
+    await ui.press({ key: 'send' })
+    expect(beneath.closes).toHaveLength(0)
+    expect(await shown(ui)).toMatch(/review your answers/i)
+    await ui.press({ key: 'back' })
+    expect(await shown(ui)).toContain('Question 2 of 2')
+    await ui.press({ key: 'option-1' })
+    expect(await shown(ui)).not.toContain('— not answered')
+    await ui.press({ key: 'send' })
+
+    expect(sentText(await answer)).toBe('{"cancelled":false,"answers":[{"id":"q1","choice":"b"},{"id":"q2","choice":"b"}]}')
+    await ui.unmount()
+  })
+}
 
 test('a stored round that no call waits on does not block a new ask', async ($, on) => {
   const { beneath, clock, store } = await session(on, $, 'drawn')
@@ -1754,11 +1836,11 @@ for (const columns of [80, 100, 120]) {
   })
 
   test(`at ${columns} body columns the summary is one column with no question list and no bordered box, and a blank row above and below the buttons`, async ($, on) => {
-    const { beneath, clock } = await session(on, $, 'drawn')
+    const { beneath, clock, store } = await session(on, $, 'drawn')
+    store.leaveState(pressed(THREE_OPEN, keysOf('end')))
     const answer = ask($, THREE_OPEN)
     await clock.settle()
     const ui = await drawnAt($, columns)
-    await next(ui, 3)
 
     const texts = (await ui.findAll({ type: 'Text' })).map(text => text.text)
     expect(texts).not.toContain('Questions')
@@ -1901,15 +1983,16 @@ for (const columns of [120, 100, 80]) {
     expect(containerRows[0], 'the blank row between the title and the first option').toBe('')
     expect(containerRows.slice(1)).toHaveLength(6 + 5)
     await ui.press({ key: 'option-0' })
-    expect((await spinesOf(ui)).map(([text]) => text)).toEqual(['▌', ' ', ' ', ' ', ' ', ' '])
-    expect((await buttonLabelsOf(ui)).map(label => label[0])).toEqual(['●', '○', '○', '○', '○', '○'])
+    expect(await shown(ui)).toContain('Question 2 of 2')
+    expect(await spinesOf(ui)).toEqual([['▌', ACCENT], [' ', undefined]])
+    expect((await buttonLabelsOf(ui)).map(label => label[0])).toEqual(['●', '○'])
     beneath.endBy('person')
     await answer
     await ui.unmount()
   })
 }
 
-test('an option row keeps the hotkey digit of its option, says recommended in italic on the recommended one only, and its press chooses the option', async ($, on) => {
+test('an option row keeps the hotkey digit of its option, says recommended in italic on the recommended one only, and its press picks the option and opens the next page', async ($, on) => {
   const { beneath, clock } = await session(on, $, 'drawn')
   const answer = ask($, OPEN_ROUND)
   await clock.settle()
@@ -1925,7 +2008,8 @@ test('an option row keeps the hotkey digit of its option, says recommended in it
   expect(word?.props['dimColor']).toBeUndefined()
   expect(rows.map(row => textOf(row).includes('recommended'))).toEqual([false, true])
   await ui.press({ key: 'option-0' })
-  expect((await optionLabels(ui))[0]).toContain('●')
+  expect(await shown(ui)).toContain('Question 2 of 2')
+  expect((await optionLabels(ui)).every(label => label.includes('○'))).toBe(true)
   expect((await spinesOf(ui)).map(([text]) => text)).toEqual(['▌', ' '])
   beneath.endBy('person')
   await answer
@@ -1998,11 +2082,11 @@ test('the page shortcut line shows each key in the accent and each word in the d
   const ui = await drawnAt($, 80)
 
   const { line, runs } = await shortcutRuns(ui, 'close')
-  expect(line?.text).toBe('↑↓ choose · 1-2 pick · Enter next · Esc close')
-  const keys = runs.filter(([text]) => ['↑↓', '1-2', 'Enter', 'Esc'].includes(text))
-  expect(keys.map(([text]) => text)).toEqual(['↑↓', '1-2', 'Enter', 'Esc'])
+  expect(line?.text).toBe('↑↓ move · 1-2 pick · Enter pick · → skip · Esc close')
+  const keys = runs.filter(([text]) => ['↑↓', '1-2', 'Enter', '→', 'Esc'].includes(text))
+  expect(keys.map(([text]) => text)).toEqual(['↑↓', '1-2', 'Enter', '→', 'Esc'])
   for (const [, color] of keys) expect(color).toBe('suggestion')
-  const words = runs.filter(([text]) => !['↑↓', '1-2', 'Enter', 'Esc'].includes(text))
+  const words = runs.filter(([text]) => !['↑↓', '1-2', 'Enter', '→', 'Esc'].includes(text))
   expect(words.length).toBeGreaterThan(0)
   for (const [, color] of words) expect(color).toBeUndefined()
   beneath.endBy('person')
@@ -2028,11 +2112,11 @@ test('the summary shortcut line shows each key in the accent and each word in th
 })
 
 test('the summary reads as a review: a bold heading, titles in one shared width, bold answers, a missing answer as a warning and a primary Send answers', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'drawn')
+  const { beneath, clock, store } = await session(on, $, 'drawn')
+  store.leaveState(pressed(OPEN_ROUND, keysOf('return', 'right')))
   const answer = ask($, OPEN_ROUND)
   await clock.settle()
   const ui = await drawnAt($, 80)
-  await next(ui, 2)
 
   const [heading] = await textsShowing(ui, 'Review your answers')
   expect(heading?.props['bold']).toBe(true)
@@ -2087,13 +2171,14 @@ test('the summary says in italic that an answer is a recommendation not chosen a
 })
 
 test('no color but a theme key is drawn on a page, on the summary, or in the one-column layout', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'drawn')
+  const { beneath, clock, store } = await session(on, $, 'drawn')
+  store.leaveState(pressed(OPEN_ROUND, keysOf('return', 'right')))
   const answer = ask($, OPEN_ROUND)
   await clock.settle()
   const ui = await drawnAt($, 120)
   const seen: unknown[] = []
   seen.push(...colorsIn(await ui.drawn()))
-  await next(ui, 2)
+  await ui.press({ key: 'back' })
   seen.push(...colorsIn(await ui.drawn()))
   await ui.unmount()
   const narrow = await drawnAt($, 80)

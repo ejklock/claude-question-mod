@@ -50,7 +50,7 @@ export function paneKeyAction(event: ClientKeyEvent): PaneAction | undefined {
 }
 
 /**
- * The state of a round just opened: its first page shown, nothing given.
+ * The state of a round just opened: its first page shown, nothing given, the cursor on that page's start option.
  *
  * @param {Round} round - The round to page through.
  * @param {string} callId - The tool call that holds the round open.
@@ -62,55 +62,68 @@ export function startPending(round: Round, callId: string): PendingRound {
 
 const summaryPage = (pending: PendingRound) => pending.round.questions.length
 
-function moveTo(pending: PendingRound, page: number): PendingRound {
-  return pending.opened.includes(page) ? { ...pending, page } : { ...pending, page, opened: [...pending.opened, page] }
-}
-
 function withChoice(given: readonly Answer[], id: string, choice: string): Answer[] {
   return [...given.filter(answer => answer.id !== id), { id, choice }]
 }
 
+const selectedIndex = (question: Question, given: readonly Answer[]) => question.options.findIndex(option => option.id === selectedChoice(question, given))
+
+/** The option the cursor stands on when a page opens: the one chosen or recommended, else the first. */
+const startIndex = (question: Question, given: readonly Answer[]) => Math.max(0, selectedIndex(question, given))
+
 /**
- * Gives the option at `index` on the page shown; the summary and an index past the options change nothing.
+ * The option under the cursor on the page of a question.
+ *
+ * A round stored with no cursor, or one never moved on this page, has the cursor on the page's start option.
+ *
+ * @param {PendingRound} pending - The stored round.
+ * @param {Question} question - The question on the page shown.
+ * @returns {number} The option's position on the page.
+ */
+export function cursorIndex(pending: PendingRound, question: Question): number {
+  return pending.cursor ?? startIndex(question, pending.given)
+}
+
+/** Shows another page, with the cursor on the option that page opens on. */
+function moveTo(pending: PendingRound, page: number): PendingRound {
+  const opened = pending.opened.includes(page) ? pending.opened : [...pending.opened, page]
+  const question = pending.round.questions[page]
+  const moved = { ...pending, page, opened }
+
+  return question === undefined ? moved : { ...moved, cursor: startIndex(question, pending.given) }
+}
+
+/**
+ * Gives the option at `index` on the page shown and opens the next page, the summary after the last question; the summary and an index past the options change nothing.
  *
  * @param {PendingRound} pending - The state to change.
  * @param {number} index - The option's position on the page.
- * @returns {PendingRound} The state with the option chosen.
+ * @returns {PendingRound} The state with the option chosen and the next page shown.
  */
 export function choose(pending: PendingRound, index: number): PendingRound {
   const question = pending.round.questions[pending.page]
   const option = question?.options[index]
+  if (question === undefined || option === undefined) return pending
 
-  return question === undefined || option === undefined ? pending : { ...pending, given: withChoice(pending.given, question.id, option.id) }
+  return moveTo({ ...pending, given: withChoice(pending.given, question.id, option.id) }, pending.page + 1)
 }
 
-const selectedIndex = (question: Question, given: readonly Answer[]) => question.options.findIndex(option => option.id === selectedChoice(question, given))
+/** Moves the cursor one option and stops at the first and the last; nothing is chosen. */
+function moveCursor(pending: PendingRound, question: Question, direction: 'previous' | 'next'): PendingRound {
+  const current = cursorIndex(pending, question)
+  const cursor = direction === 'next' ? Math.min(question.options.length - 1, current + 1) : Math.max(0, current - 1)
 
-function neighbourOption(question: Question, current: number, direction: 'previous' | 'next'): number {
-  const last = question.options.length - 1
-  if (direction === 'next') return current < 0 ? 0 : Math.min(last, current + 1)
-
-  return current < 0 ? last : Math.max(0, current - 1)
-}
-
-/** Moves the selection one option; a move that stays where it was changes nothing, so the standing recommendation is not taken as given. */
-function moveSelection(pending: PendingRound, question: Question, direction: 'previous' | 'next'): PendingRound {
-  const current = selectedIndex(question, pending.given)
-  const target = neighbourOption(question, current, direction)
-
-  return target === current ? pending : choose(pending, target)
+  return { ...pending, cursor }
 }
 
 function accept(pending: PendingRound, question: Question | undefined): PendingRound {
   if (question === undefined) return acceptedAnswers(pending.round, pending.given).isComplete ? { ...pending, isSending: true } : pending
-  const choice = selectedChoice(question, pending.given)
-  const accepted = choice === undefined ? pending : { ...pending, given: withChoice(pending.given, question.id, choice) }
 
-  return moveTo(accepted, pending.page + 1)
+  return choose(pending, cursorIndex(pending, question))
 }
 
 /**
- * The state after an action: pages stay within the first question and the summary, and the summary sends only a complete round.
+ * The state after an action: pages stay within the first question and the summary, the arrows move the cursor without choosing, Enter picks the option under it and opens the next page, and the summary sends only a complete round.
  *
  * @param {PendingRound} pending - The state to change.
  * @param {PaneAction} action - What the owner did.
@@ -121,7 +134,7 @@ export function step(pending: PendingRound, action: PaneAction): PendingRound {
   switch (action) {
     case 'previous-option':
     case 'next-option':
-      return question === undefined ? pending : moveSelection(pending, question, action === 'next-option' ? 'next' : 'previous')
+      return question === undefined ? pending : moveCursor(pending, question, action === 'next-option' ? 'next' : 'previous')
     case 'accept':
       return accept(pending, question)
     case 'back':
@@ -229,7 +242,7 @@ function drawRound($: Host, e: Parameters<Hook<'ui.render'>>[1], pending: Pendin
     next: () => act($, current => step(current, 'accept')),
     send: () => act($, current => step(current, 'accept')),
   }
-  const drawing = { elements, pending, presses }
+  const drawing = { elements, pending, presses, cursor: question === undefined ? 0 : cursorIndex(pending, question) }
   const focusHint = e.component !== 'Pane' || e.props.isFocused ? undefined : (
     <Text bold inverse>
       {FOCUS_HINT}

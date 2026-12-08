@@ -16,6 +16,8 @@ export type PendingRound = {
   page: number
   /** The options the owner chose or accepted, one per question at most. */
   given: StoredAnswer[]
+  /** The option under the cursor on the page shown, by position; absent in a round stored before the cursor, which then stands on the page's start option. */
+  cursor?: number
   /** The pages shown at least once. */
   opened: number[]
   /** Present once the owner sent the round from the summary. */

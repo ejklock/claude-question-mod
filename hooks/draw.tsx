@@ -21,6 +21,8 @@ export type Drawing = {
   elements: Pick<Terminal, 'Box' | 'Button' | 'Progress' | 'Text'>
   pending: PendingRound
   presses: Presses
+  /** The option under the cursor on the page shown, by position. */
+  cursor: number
 }
 
 /** The theme keys the pane colors text with: the accent, an answer given and an answer missing; no key is the terminal's default foreground. */
@@ -92,14 +94,14 @@ function header({ elements: { Box, Progress, Text }, pending }: Drawing) {
   )
 }
 
-/** One option: the spine in the accent when it is the one under the cursor, then its button, then the word `recommended` after the recommended label. */
-function optionRow({ elements: { Box, Button, Text }, pending, presses }: Drawing, question: Question, index: number) {
+/** One option: the spine in the accent when it is the one under the cursor, then its button marked `●` when chosen, then the word `recommended` after the recommended label. */
+function optionRow({ elements: { Box, Button, Text }, pending, presses, cursor }: Drawing, question: Question, index: number) {
   const option = question.options[index]
-  const isSelected = option?.id === selectedChoice(question, pending.given)
+  const isUnderCursor = index === cursor
 
   return (
     <Box key={`option-row-${index}`} gap={1}>
-      <Text {...colored(isSelected ? ACCENT : undefined)}>{isSelected ? SPINE : NO_SPINE}</Text>
+      <Text {...colored(isUnderCursor ? ACCENT : undefined)}>{isUnderCursor ? SPINE : NO_SPINE}</Text>
       <Button key={`option-${index}`} plain hotkey={String(index + 1)} label={optionLabel(question, pending.given, index)} onPress={() => presses.choose(index)} />
       {option?.id === question.recommended && <Text italic>recommended</Text>}
     </Box>
@@ -109,7 +111,7 @@ function optionRow({ elements: { Box, Button, Text }, pending, presses }: Drawin
 /**
  * Draws the page of the question the stored round is on.
  *
- * One column at every width: the header, the place line, the question and its options, with a blank row between the question and its first option. Each option is a row apart from the next by a blank row: the accent spine before the one under the cursor, `●` for the chosen option and `○` for the others, and the word `recommended` after the recommended label. A blank row stands above the buttons and another between the buttons and the shortcut line.
+ * One column at every width: the header, the place line, the question and its options, with a blank row between the question and its first option. Each option is a row apart from the next by a blank row: the accent spine before the one under the cursor, which the arrows move without choosing, `●` for the chosen or recommended option and `○` for the others, and the word `recommended` after the recommended label. A digit, a click or Enter picks an option. A blank row stands above the buttons and another between the buttons and the shortcut line.
  *
  * @param {Drawing} drawing - The elements, the stored round and what a press does.
  * @param {Question} question - The question on the page.
@@ -134,7 +136,7 @@ export function drawPage(drawing: Drawing, question: Question) {
           <Button key="back" variant="secondary" hotkey="p" label="← Back" onPress={() => drawing.presses.back()} />
           <Button key="accept" variant="primary" hotkey="n" label="Next →" onPress={() => drawing.presses.next()} />
         </Box>
-        {shortcutLine(Text, [['↑↓', 'choose'], [`1-${question.options.length}`, 'pick'], ['Enter', 'next'], ['Esc', 'close']])}
+        {shortcutLine(Text, [['↑↓', 'move'], [`1-${question.options.length}`, 'pick'], ['Enter', 'pick'], ['→', 'skip'], ['Esc', 'close']])}
       </Box>
     </Box>
   )
