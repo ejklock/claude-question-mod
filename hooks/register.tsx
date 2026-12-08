@@ -5,6 +5,7 @@ import type { Round, RoundResult } from '../core/round'
 import type { PendingRound } from '../types'
 import { askRound, registerDialog } from './dialog'
 import { PANE_ID, claimRound, registerPane, takeRound } from './pane'
+import { queueTool, registerQueue } from './queue'
 
 type Host = Parameters<Hook<'ui.render'>>[0]
 
@@ -129,10 +130,12 @@ const failureText = (error: HookFailure) => error.message ?? `${error.kind} afte
 
 export const register: Register = on => {
   registerPane(on)
+  registerQueue(on)
   registerDialog(on)
 
   on('session.start', async ($, e, next) => {
     await $.tool.register({ name: 'ask', description: DESCRIPTION, inputSchema: { ...roundSchema }, isDeferred: false })
+    await $.tool.register({ ...queueTool, isDeferred: false })
 
     return next(e)
   })

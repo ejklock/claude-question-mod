@@ -504,7 +504,7 @@ test('the tool is registered with the core schema and a description that states 
   const { beneath } = await session(on, $, 'drawn')
   const tool = beneath.tools.find(spec => spec.name === 'ask')
 
-  expect(beneath.tools).toHaveLength(1)
+  expect(beneath.tools.filter(spec => spec.name === 'ask')).toHaveLength(1)
   expect(tool?.isDeferred).toBe(false)
   expect(tool?.inputSchema).toEqual(roundSchema)
   const description = tool?.description ?? ''

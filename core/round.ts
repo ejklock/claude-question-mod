@@ -9,7 +9,8 @@ const optionSchema = Type.Object({
   label: Type.String({ minLength: 1 }),
 })
 
-const questionSchema = Type.Object({
+/** The JSON Schema of one question, shared by every tool that asks one. Cross-field rules live in `questionViolation`. */
+export const questionSchema = Type.Object({
   id: Type.String({ minLength: 1 }),
   title: Type.String({ minLength: 1 }),
   options: Type.Array(optionSchema, { minItems: MIN_OPTIONS, maxItems: MAX_OPTIONS }),
@@ -45,9 +46,12 @@ export type AcceptedAnswers = { isComplete: true; answers: Answer[] } | { isComp
 
 const ROOT = 'round'
 
-/** A field path as written in an error: `questions[0].options[1].id`; the round itself is `round`. */
-function fieldPath(segments: readonly string[]): string {
-  if (segments.length === 0) return ROOT
+/** What breaks a contract: the path of the field and why. */
+export type Violation = { field: string; message: string }
+
+/** A field path as written in an error: `questions[0].options[1].id`; the whole input is named by `root`. */
+function fieldPath(segments: readonly string[], root: string): string {
+  if (segments.length === 0) return root
 
   return segments.reduce((path, segment) => {
     if (/^\d+$/.test(segment)) return `${path}[${segment}]`
@@ -70,33 +74,53 @@ function describeViolation(keyword: string, params: Record<string, unknown>, fal
   return fallback
 }
 
-/** The first violation of the schema, as a field path and what is wrong. */
-function schemaViolation(input: unknown): { field: string; message: string } | undefined {
-  const [error] = Errors(roundSchema, input)
+/**
+ * The first violation among a schema's validation errors, as a field path and what is wrong.
+ *
+ * @param {ReturnType<typeof Errors>} errors - What `Errors` reported for the input against its schema.
+ * @param {string} root - The name a violation of the whole input carries as its field.
+ * @returns {Violation | undefined} The first violation, or undefined when there is none.
+ */
+export function schemaViolation(errors: ReturnType<typeof Errors>, root: string): Violation | undefined {
+  const [error] = errors
   if (error === undefined) return undefined
   const segments = pointerSegments(error.instancePath)
   const missing = error.keyword === 'required' ? (error.params['requiredProperties'] as unknown) : undefined
   const missingName = Array.isArray(missing) ? String(missing[0]) : undefined
   const path = missingName === undefined ? segments : [...segments, missingName]
 
-  return { field: fieldPath(path), message: describeViolation(error.keyword, error.params, error.message) }
+  return { field: fieldPath(path, root), message: describeViolation(error.keyword, error.params, error.message) }
 }
 
-/** The first rule a schema cannot express that the round breaks: unique ids, and `recommended` naming an option. */
-function crossFieldViolation(round: Round): { field: string; message: string } | undefined {
+/**
+ * The first rule a schema cannot express that one question breaks: unique option ids, and `recommended` naming an option.
+ *
+ * @param {Question} question - The question to check.
+ * @param {string} at - The question's path in the input, such as `questions[0]`.
+ * @returns {Violation | undefined} The field path and message of the first violation, or undefined when the question holds.
+ */
+export function questionViolation(question: Question, at: string): Violation | undefined {
+  const optionIds = new Set<string>()
+  for (const [position, option] of question.options.entries()) {
+    if (optionIds.has(option.id)) return { field: `${at}.options[${position}].id`, message: `duplicates the id of an earlier option: ${option.id}` }
+    optionIds.add(option.id)
+  }
+  if (question.recommended !== undefined && !optionIds.has(question.recommended)) {
+    return { field: `${at}.recommended`, message: `names no option of the question: ${question.recommended}` }
+  }
+
+  return undefined
+}
+
+/** The first rule a schema cannot express that the round breaks: unique question ids, and each question's own rules. */
+function crossFieldViolation(round: Round): Violation | undefined {
   const questionIds = new Set<string>()
   for (const [index, question] of round.questions.entries()) {
     const at = `questions[${index}]`
     if (questionIds.has(question.id)) return { field: `${at}.id`, message: `duplicates the id of an earlier question: ${question.id}` }
     questionIds.add(question.id)
-    const optionIds = new Set<string>()
-    for (const [position, option] of question.options.entries()) {
-      if (optionIds.has(option.id)) return { field: `${at}.options[${position}].id`, message: `duplicates the id of an earlier option: ${option.id}` }
-      optionIds.add(option.id)
-    }
-    if (question.recommended !== undefined && !optionIds.has(question.recommended)) {
-      return { field: `${at}.recommended`, message: `names no option of the question: ${question.recommended}` }
-    }
+    const violation = questionViolation(question, at)
+    if (violation !== undefined) return violation
   }
 
   return undefined
@@ -110,7 +134,7 @@ function crossFieldViolation(round: Round): { field: string; message: string } |
  */
 export function parseRound(input: unknown): ParsedRound {
   if (!Check(roundSchema, input)) {
-    const violation = schemaViolation(input)
+    const violation = schemaViolation(Errors(roundSchema, input), ROOT)
 
     return { isValid: false, field: violation?.field ?? ROOT, message: violation?.message ?? 'is not a round' }
   }

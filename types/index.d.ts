@@ -24,8 +24,11 @@ export type PendingRound = {
   isSending?: true
 }
 
+/** The questions the model queued that the owner has not answered, in the order they were queued. */
+export type PendingQueue = { questions: StoredQuestion[] }
+
 declare module 'claude-code' {
   interface PluginState {
-    'question-round': { pending: Shaped<{ current?: PendingRound }> }
+    'question-round': { pending: Shaped<{ current?: PendingRound }>; queue: Shaped<PendingQueue> }
   }
 }
