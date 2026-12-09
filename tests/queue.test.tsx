@@ -2,7 +2,8 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { ClientKeyEvent, On, PaneCloseInput, PaneOpenArgs, PromptSubmitInput, RegisteredToolSpec, RenderSurface } from 'claude-code'
 
-import { parseQueue } from '../core/queue'
+import { dismiss, dismissalText, parseQueue, restoreQuestion } from '../core/queue'
+import { NO_SPINE } from '../hooks/look'
 import { QUEUE_KEYS, cursorAfterPick, moveCursor, queueKeyAction, underCursor } from '../hooks/queue'
 
 const PLUGIN = 'question-round'
@@ -127,7 +128,12 @@ type Drawn = Awaited<ReturnType<typeof drawn>>
 const titlesOf = async (ui: Drawn) =>
   (await ui.findAll({ type: 'Text' })).filter(text => text.props['bold'] === true && text.props['color'] === undefined && text.props['inverse'] === undefined).map(text => text.text)
 
-const labelsOf = async (ui: Drawn) => (await ui.findAll({ type: 'Button' })).map(button => String(button.props['label']))
+const DISMISS = 'Dismiss'
+
+const isDismiss = (button: { props: Record<string, unknown> }) => button.props['label'] === DISMISS
+
+/** The labels of the option buttons, in order; the Dismiss buttons are left out. */
+const labelsOf = async (ui: Drawn) => (await ui.findAll({ type: 'Button' })).filter(button => !isDismiss(button)).map(button => String(button.props['label']))
 
 const pushed = (id: string, choice: string) => JSON.stringify({ pending_answer: { id, choice } })
 
@@ -500,8 +506,8 @@ const rowsDrawn = async (ui: Drawn) => rowsOfTree(await ui.drawn())
 /** The option rows that carry the spine, as they read. */
 const spineRows = async (ui: Drawn) => (await rowsDrawn(ui)).filter(row => row.startsWith('▌'))
 
-/** The hotkey of each Button, in the order the buttons are drawn. */
-const hotkeysOf = async (ui: Drawn) => (await ui.findAll({ type: 'Button' })).map(button => button.props['hotkey'])
+/** The hotkey of each option Button, in the order the buttons are drawn. */
+const hotkeysOf = async (ui: Drawn) => (await ui.findAll({ type: 'Button' })).filter(button => !isDismiss(button)).map(button => button.props['hotkey'])
 
 /** Presses the button that shows the label. */
 async function pressLabelled(ui: Drawn, label: string) {
@@ -613,14 +619,14 @@ test('the header row reads Pending, a dot and the open count, with Pending bold 
 test('the shortcut line reads the moves, the digits of the question under the cursor, and Enter', async ($, on) => {
   const { ui } = await queuedWithCursor($, on, undefined, [named('two'), triple('three')])
 
-  expect((await rowsDrawn(ui)).at(-1)).toBe('↑↓ move · 1-2 pick · Enter pick')
+  expect((await rowsDrawn(ui)).at(-1)).toBe('↑↓ move · 1-2 pick · Enter pick · d dismiss')
   await ui.unmount()
 })
 
 test('the shortcut line counts the digits of the question the cursor has moved to', async ($, on) => {
   const { ui } = await queuedWithCursor($, on, 2, [named('two'), triple('three')])
 
-  expect((await rowsDrawn(ui)).at(-1)).toBe('↑↓ move · 1-3 pick · Enter pick')
+  expect((await rowsDrawn(ui)).at(-1)).toBe('↑↓ move · 1-3 pick · Enter pick · d dismiss')
   await ui.unmount()
 })
 
@@ -935,16 +941,16 @@ const withOptions = (id: string, count: number, extra: object = {}) =>
 test('the rows the open asks for are the rows drawn, for one question of two options', async ($, on) => {
   const { asked, drawnRows } = await askedAndDrawn($, on, [withOptions('only', 2)])
 
-  // hint, header, blank, title, blank, two options with a blank between, blank, shortcut line
-  expect(drawnRows).toBe(1 + 1 + 1 + 1 + 1 + 3 + 1 + 1)
+  // hint, header, blank, title, blank, two options with a blank between, blank, the Dismiss row, blank, shortcut line
+  expect(drawnRows).toBe(1 + 1 + 1 + 1 + 1 + 3 + 1 + 1 + 1 + 1)
   expect(asked).toBe(drawnRows)
 })
 
 test('the rows the open asks for are the rows drawn, for three questions of six options', async ($, on) => {
   const { asked, drawnRows } = await askedAndDrawn($, on, [withOptions('a', 6), withOptions('b', 6), withOptions('c', 6)])
 
-  // hint, header, blank, three questions of title, blank and eleven option rows with two blank rows between them, blank, shortcut line
-  expect(drawnRows).toBe(1 + 1 + 1 + 3 * (1 + 1 + 11) + 2 * 2 + 1 + 1)
+  // hint, header, blank, three questions of title, blank, eleven option rows, blank and the Dismiss row with two blank rows between them, blank, shortcut line
+  expect(drawnRows).toBe(1 + 1 + 1 + 3 * (1 + 1 + 11 + 1 + 1) + 2 * 2 + 1 + 1)
   expect(asked).toBe(drawnRows)
 })
 
@@ -953,4 +959,198 @@ test('a title that wraps at the pane columns asks for the rows it wraps to', asy
 
   // 170 characters in 80 columns take 3 rows, where the drawn tree holds the title as one
   expect(asked).toBe(drawnRows + 2)
+})
+
+test('dismissing an open question takes it out, keeps the others in order, and reports its text and the place it held', () => {
+  const open = [named('first'), named('second'), named('third')]
+  const dismissed = dismiss(open, 'second')
+
+  expect(dismissed?.open).toEqual([named('first'), named('third')])
+  expect(dismissed?.text).toBe('{"pending_answer":{"id":"second","dismissed":true}}')
+  expect(dismissed?.question).toEqual(named('second'))
+  expect(dismissed?.index).toBe(1)
+})
+
+test('the dismissal text is one JSON line naming the question and the dismissal, ids verbatim', () => {
+  expect(dismissalText('bucket')).toBe('{"pending_answer":{"id":"bucket","dismissed":true}}')
+  expect(dismissalText('a b')).toBe('{"pending_answer":{"id":"a b","dismissed":true}}')
+})
+
+test('dismissing an id that is not open does nothing', () => {
+  expect(dismiss([named('first')], 'unknown')).toBeUndefined()
+  expect(dismiss([], 'first')).toBeUndefined()
+})
+
+test('a dismissed question restored after a refusal is back at its place', () => {
+  const open = [named('first'), named('second'), named('third')]
+  const dismissed = dismiss(open, 'second')
+
+  expect(restoreQuestion(dismissed?.open ?? [], dismissed?.question ?? named('missing'), dismissed?.index ?? 0)).toEqual(open)
+})
+
+/** The Dismiss buttons of the pane, in the order of their questions. */
+const dismissButtons = async (ui: Drawn) => (await ui.findAll({ type: 'Button' })).filter(isDismiss)
+
+/** Presses the Dismiss button of the question at `index`. */
+async function pressDismiss(ui: Drawn, index: number) {
+  await ui.press({ key: (await dismissButtons(ui))[index]?.key ?? '' })
+}
+
+test('each question ends with one Dismiss button after its last option, in the secondary variant', async ($, on) => {
+  const { ui } = await queuedWithCursor($, on, undefined, [named('first'), named('second')])
+
+  expect((await ui.findAll({ type: 'Button' })).map(button => button.props['label'])).toEqual(['○ first-a', '○ first-b', DISMISS, '○ second-a', '○ second-b', DISMISS])
+  expect((await dismissButtons(ui)).map(button => button.props['variant'])).toEqual(['secondary', 'secondary'])
+  await ui.unmount()
+})
+
+test('a blank row and the Dismiss row follow the last option, lined up under the option labels', async ($, on) => {
+  const { ui } = await queuedWithCursor($, on, undefined, [named('first')])
+
+  expect((await rowsDrawn(ui)).slice(4, 9)).toEqual(['▌ ○ first-a', '', '○ first-b', '', DISMISS])
+  const dismissRow = (await ui.findAll({ type: 'Box' })).find(box => (box.children ?? []).some(child => typeof child === 'object' && child !== null && (child as Node).props?.['label'] === DISMISS))
+  expect(dismissRow?.props['gap']).toBe(1)
+  const spacer = (dismissRow?.children ?? [])[0] as Node | undefined
+  expect(spacer?.type).toBe('Text')
+  expect(textOf(spacer)).toBe(NO_SPINE)
+  await ui.unmount()
+})
+
+test('with the cursor on the first question only its Dismiss button carries the key d', async ($, on) => {
+  const first = await queuedWithCursor($, on, undefined, [named('first'), named('second')])
+  expect((await dismissButtons(first.ui)).map(button => button.props['hotkey'])).toEqual(['d', undefined])
+  await first.ui.unmount()
+})
+
+test('the key d is on the second question Dismiss once the cursor is on that question', async ($, on) => {
+  const { ui } = await queuedWithCursor($, on, 2, [named('first'), named('second')])
+
+  expect((await dismissButtons(ui)).map(button => button.props['hotkey'])).toEqual([undefined, 'd'])
+  await ui.unmount()
+})
+
+test('pressing Dismiss pushes one plugin message with the dismissed JSON line and drops that question, the other stays', async ($, on) => {
+  const { ui, seen, clock } = await queuedWithCursor($, on, undefined, [named('first'), named('second')])
+
+  await pressDismiss(ui, 0)
+  await clock.settle()
+
+  expect(seen.prompts).toHaveLength(1)
+  expect(seen.prompts[0]).toMatchObject({ text: '{"pending_answer":{"id":"first","dismissed":true}}', wait: false })
+  expect(seen.prompts[0]?.origin).toMatchObject({ kind: 'plugin', name: PLUGIN })
+  expect(seen.prompts[0]?.origin).not.toHaveProperty('asUser')
+  expect(await titlesOf(ui)).toEqual(['Title second'])
+  expect(await dismissButtons(ui)).toHaveLength(1)
+  expect(seen.closes).toHaveLength(0)
+  expect(seen.toasts).toEqual([])
+  await ui.unmount()
+})
+
+test('the Dismiss button carrying d is pressed by that key and pushes the dismissal of the question under the cursor', async ($, on) => {
+  const { ui, seen, clock } = await queuedWithCursor($, on, 2, [named('first'), named('second')])
+  const keyed = (await ui.findAll({ type: 'Button' })).find(button => button.props['hotkey'] === 'd')
+
+  await ui.press({ key: keyed?.key ?? '' })
+  await clock.settle()
+
+  expect(seen.prompts.map(prompt => prompt.text)).toEqual(['{"pending_answer":{"id":"second","dismissed":true}}'])
+  await ui.unmount()
+})
+
+test('dismissing the last open question closes the pane', async ($, on) => {
+  const { ui, seen, clock } = await queuedWithCursor($, on, undefined, [named('first'), named('second')])
+
+  await pressDismiss(ui, 0)
+  await clock.settle()
+  expect(seen.closes).toHaveLength(0)
+  await pressDismiss(ui, 0)
+  await clock.settle()
+
+  expect(seen.prompts.map(prompt => prompt.text)).toEqual(['{"pending_answer":{"id":"first","dismissed":true}}', '{"pending_answer":{"id":"second","dismissed":true}}'])
+  expect(seen.closes).toEqual([expect.objectContaining({ id: PENDING_PANE_ID })])
+  await ui.unmount()
+})
+
+test('a refused push of a dismissal puts the question back at its place, names it in a toast, and keeps the cursor from before', async ($, on) => {
+  const { ui, seen, clock } = await queuedWithCursor($, on, 3, [named('first'), named('second', { recommended: 'a' }), named('third')])
+  seen.refuse.submit = { drop: 'busy' }
+
+  await pressDismiss(ui, 1)
+  await clock.settle()
+
+  expect(seen.toasts).toHaveLength(1)
+  expect(seen.toasts[0]).toContain('second')
+  expect(seen.toasts[0]).toContain('busy')
+  expect(await titlesOf(ui)).toEqual(['Title first', 'Title second', 'Title third'])
+  expect(await spineRows(ui)).toEqual(['▌ ○ second-b'])
+  await ui.unmount()
+})
+
+test('a refused push of a dismissal of a question the cursor is not on leaves the cursor on its option', async ($, on) => {
+  const { ui, seen, clock } = await queuedWithCursor($, on, 3, [named('first'), named('second')])
+  seen.refuse.submit = { reject: 'engine down' }
+
+  await pressDismiss(ui, 0)
+  await clock.settle()
+
+  expect(await titlesOf(ui)).toEqual(['Title first', 'Title second'])
+  expect(await spineRows(ui)).toEqual(['▌ ○ second-b'])
+  await ui.unmount()
+})
+
+test('a refused dismissal of the only question reopens the pane that the dismissal had closed', async ($, on) => {
+  const { ui, seen, clock } = await queuedWithCursor($, on, undefined, [named('only')])
+  seen.refuse.submit = { drop: 'blocked' }
+
+  await pressDismiss(ui, 0)
+  await clock.settle()
+
+  expect(seen.closes).toEqual([expect.objectContaining({ id: PENDING_PANE_ID })])
+  expect(seen.opens).toHaveLength(2)
+  expect(await titlesOf(ui)).toEqual(['Title only'])
+  await ui.unmount()
+})
+
+test('after dismissing the question under the cursor the cursor is on the recommended option of the question now at that place', async ($, on) => {
+  const { ui, clock } = await queuedWithCursor($, on, 2, [named('first'), named('middle'), named('last', { recommended: 'b' })])
+
+  await pressDismiss(ui, 1)
+  await clock.settle()
+
+  expect(await titlesOf(ui)).toEqual(['Title first', 'Title last'])
+  expect(await spineRows(ui)).toEqual(['▌ ● last-b recommended'])
+  await ui.unmount()
+})
+
+test('after dismissing the question under the cursor the cursor is on the first option of the question now at that place when it recommends none', async ($, on) => {
+  const { ui, clock } = await queuedWithCursor($, on, 3, [named('first'), named('middle'), named('last')])
+
+  await pressDismiss(ui, 1)
+  await clock.settle()
+
+  expect(await spineRows(ui)).toEqual(['▌ ○ last-a'])
+  await ui.unmount()
+})
+
+for (const [cursor, row] of [[0, '▌ ○ first-a'], [1, '▌ ○ first-b'], [2, '▌ ○ second-a'], [3, '▌ ○ second-b']] as const) {
+  test(`with the cursor at ${cursor} the spine is on the option ${row} and on no Dismiss row`, async ($, on) => {
+    const { ui } = await queuedWithCursor($, on, cursor, [named('first'), named('second')])
+
+    expect(await spineRows(ui)).toEqual([row])
+    await ui.unmount()
+  })
+}
+
+test('the arrows cross from the last option of a question to the first of the next without a stop on a Dismiss row', () => {
+  const open = [named('first'), named('second')]
+
+  expect(underCursor(open, moveCursor(open, 1, 'next'))).toEqual({ id: 'second', choice: 'a' })
+  expect(underCursor(open, moveCursor(open, 2, 'previous'))).toEqual({ id: 'first', choice: 'b' })
+})
+
+test('the queue tool tells the model that the owner may dismiss a question and the JSON line that arrives then', async ($, on) => {
+  const { seen } = await session(on, $)
+  const description = seen.tools.find(tool => tool.name === 'queue')?.description
+
+  expect(description).toContain('{"pending_answer":{"id":"<question id>","dismissed":true}}')
 })

@@ -1,11 +1,11 @@
 import { atom, read, update } from 'claude-code'
 import type { ClientKeyEvent, Hook, HookFailure, On } from 'claude-code'
 
-import { MOST_OPEN, addQuestions, parseQueue, pick, queueSchema, queuedText, restoreQuestion, withoutQuestions } from '../core/queue'
+import { MOST_OPEN, addQuestions, dismiss, parseQueue, pick, queueSchema, queuedText, restoreQuestion, withoutQuestions } from '../core/queue'
 import type { ParsedQueue, Picked } from '../core/queue'
 import type { Question } from '../core/round'
 import type { PendingQueue } from '../types'
-import { ACCENT, focusHint, optionRow, shortcutLine } from './look'
+import { ACCENT, NO_SPINE, OPTION_ROW_GAP, focusHint, optionRow, shortcutLine } from './look'
 import { wrappedRows } from './scrollbar'
 
 type Host = Parameters<Hook<'ui.render'>>[0]
@@ -26,6 +26,9 @@ const SHORTCUT_ROWS = 1
 // The blank row between a question's title and its first option, and between one option and the next.
 const TITLE_GAP_ROWS = 1
 const OPTION_GAP_ROWS = 1
+// The blank row between a question's last option and its Dismiss row, and the Dismiss row itself.
+const DISMISS_GAP_ROWS = 1
+const DISMISS_ROWS = 1
 // The blank rows between one question and the next: one more than between options, so the options of a question read as a group.
 const QUESTION_GAP_ROWS = OPTION_GAP_ROWS + 1
 
@@ -39,6 +42,7 @@ export const queueTool = {
     'Each question has 2 to 6 options. `recommended` is the id of one of its options: the pane preselects it and says it is recommended.',
     'The questions are listed in a pending pane beside the chat, where the owner answers them in any order.',
     'Each option the owner picks reaches you as a message of its own, one JSON line: {"pending_answer":{"id":"<question id>","choice":"<option id>"}}.',
+    'The owner may also dismiss a question without answering it; that reaches you the same way, as {"pending_answer":{"id":"<question id>","dismissed":true}}.',
     'Result: JSON text {"queued":["<question id>", …]} in call order.',
     'An invalid call returns an error naming the field, such as `questions[0].options`.',
   ].join(' '),
@@ -48,9 +52,14 @@ export const queueTool = {
 /** The queue of questions the model asked and the owner has not answered; empty while none is open. */
 const pendingQueue = atom({ plugin: 'question-round', key: 'queue' } as const, { questions: [] }, { shape: 'queue-1' })
 
-/** Rows a question takes: its title wrapped at the pane's columns, a blank row, and its options with a blank row between them. */
+/** Rows a question takes: its title wrapped at the pane's columns, a blank row, its options with a blank row between them, a blank row and the Dismiss row. */
 const questionRows = (question: Question) =>
-  Math.max(1, wrappedRows(question.title, PANE_COLUMNS)) + TITLE_GAP_ROWS + question.options.length + (question.options.length - 1) * OPTION_GAP_ROWS
+  Math.max(1, wrappedRows(question.title, PANE_COLUMNS)) +
+  TITLE_GAP_ROWS +
+  question.options.length +
+  (question.options.length - 1) * OPTION_GAP_ROWS +
+  DISMISS_GAP_ROWS +
+  DISMISS_ROWS
 
 /** Rows the pane asks for: the focus line, the header, every question, a blank row between questions, and the shortcut line. */
 const paneRows = (questions: readonly Question[]) =>
@@ -187,28 +196,28 @@ const refusalOf = ($: Host, text: string): Promise<string | undefined> => $.prom
 const queueOf = (questions: Question[], cursor: number | undefined): PendingQueue =>
   questions.length === 0 || cursor === undefined ? { questions } : { questions, cursor }
 
-/** Puts the question of an answer that did not reach the model back in its place with the cursor the pick moved, tells the owner why, and draws the pane again. */
+/** Puts the question of an answer or dismissal that did not reach the model back in its place with the cursor from before the pick or dismissal, tells the owner why, and draws the pane again. */
 async function giveBack($: Host, answered: Picked, reason: string, cursor: number | undefined): Promise<void> {
   const { questions } = await update($, pendingQueue, state => queueOf(restoreQuestion(state.questions, answered.question, answered.index), cursor))
-  await $.ui.toast(`the answer to ${answered.question.id} did not reach the model (${reason}); the question is back in the pane`)
+  await $.ui.toast(`your response to ${answered.question.id} did not reach the model (${reason}); the question is back in the pane`)
   await $.ui.open(openArgs(questions))
 }
 
 /**
- * Answers a question the owner picked an option for: it leaves the queue, its answer is pushed to the model, and the pane closes once nothing is left.
+ * Takes a question out of the queue the owner has settled, pushes what it says to the model, and closes the pane once nothing is left.
  *
  * The push is not awaited: the text enters the running turn at its next step. When it does not enter, the question goes back and the owner is told.
  *
  * @param {Host} $ - The hook's engine handle.
- * @param {string} id - The id of the question picked on.
- * @param {string} choice - The id of the option picked.
+ * @param {string} id - The id of the question settled.
+ * @param {(open: readonly Question[]) => Picked | undefined} take - Builds what the settling changes in the open questions: a pick or a dismissal.
  * @returns {Promise<void>} Settles once the queue is written and, when empty, the pane is closed.
  */
-async function answer($: Host, id: string, choice: string): Promise<void> {
+async function settle($: Host, id: string, take: (open: readonly Question[]) => Picked | undefined): Promise<void> {
   let picked: Picked | undefined
   let before: number | undefined
   const { questions } = await update($, pendingQueue, state => {
-    picked = pick(state.questions, id, choice)
+    picked = take(state.questions)
     before = state.cursor
 
     return picked === undefined ? state : queueOf(picked.open, cursorAfterPick(state.questions, state.cursor, id))
@@ -220,6 +229,12 @@ async function answer($: Host, id: string, choice: string): Promise<void> {
     .catch(error => $.ui.toast(messageOf(error)))
   if (questions.length === 0) await $.ui.close({ id: PENDING_PANE_ID })
 }
+
+/** Answers a question the owner picked an option for. */
+const answer = ($: Host, id: string, choice: string): Promise<void> => settle($, id, open => pick(open, id, choice))
+
+/** Dismisses a question the owner took out without an answer. */
+const dismissal = ($: Host, id: string): Promise<void> => settle($, id, open => dismiss(open, id))
 
 /**
  * Does what a key stands for: the arrows move the cursor, Enter picks the option under it.
@@ -243,7 +258,7 @@ async function keyed($: Host, action: QueueAction): Promise<void> {
 /**
  * Draws the open questions as one list in the style of the `ask` pane.
  *
- * The focus hint comes first while the pane lacks the keyboard; then the header, and each question with its title and its options a blank row apart, a blank row more between questions. The accent spine marks the option under the cursor, `●` the recommended option and `○` the others, with the word `recommended` after the recommended label. A shortcut line closes the list. The buttons of the question under the cursor carry the digits, so a digit picks that question's option and never another's; a click on any button picks the same way.
+ * The focus hint comes first while the pane lacks the keyboard; then the header, and each question with its title and its options a blank row apart, a blank row more between questions. The accent spine marks the option under the cursor, `●` the recommended option and `○` the others, with the word `recommended` after the recommended label. A blank row and a Dismiss button, lined up under the option labels, close each question; the cursor never rests on it. A shortcut line closes the list. The buttons of the question under the cursor carry the digits and its Dismiss button carries `d`, so a key acts on that question and never on another; a click on any button acts the same way.
  *
  * @param {Host} $ - The hook's engine handle.
  * @param {Parameters<Hook<'ui.render'>>[1]} e - The render event of the pane, its props saying whether the pane has the keyboard.
@@ -252,7 +267,7 @@ async function keyed($: Host, action: QueueAction): Promise<void> {
  */
 function drawQueue($: Host, e: Parameters<Hook<'ui.render'>>[1], queue: PendingQueue) {
   const elements = $.ui.resolve(e)
-  const { Box, Text } = elements
+  const { Box, Button, Text } = elements
   const { questions } = queue
   const at = locate(questions, queue.cursor)
   const digits = questions[at?.question ?? 0]?.options.length ?? 0
@@ -287,10 +302,14 @@ function drawQueue($: Host, e: Parameters<Hook<'ui.render'>>[1], queue: PendingQ
                   }),
                 )}
               </Box>
+              <Box gap={OPTION_ROW_GAP} marginTop={DISMISS_GAP_ROWS}>
+                <Text>{NO_SPINE}</Text>
+                <Button key={`dismiss-${index}`} variant="secondary" {...(index === at?.question ? { hotkey: 'd' } : {})} label="Dismiss" onPress={() => dismissal($, question.id)} />
+              </Box>
             </Box>
           ))}
         </Box>
-        {shortcutLine(Text, [['↑↓', 'move'], [`1-${digits}`, 'pick'], ['Enter', 'pick']])}
+        {shortcutLine(Text, [['↑↓', 'move'], [`1-${digits}`, 'pick'], ['Enter', 'pick'], ['d', 'dismiss']])}
       </Box>
     </Box>
   )
