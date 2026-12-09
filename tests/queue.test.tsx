@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { ClientKeyEvent, On, PaneCloseInput, PaneOpenArgs, PromptSubmitInput, RegisteredToolSpec, RenderSurface } from 'claude-code'
 
-import { dismiss, dismissalText, parseQueue, restoreQuestion } from '../core/queue'
+import { dismiss, dismissalText, parsePending, parseQueue, pendingText, recordAnswer, restoreQuestion, unrecordAnswer } from '../core/queue'
 import { NO_SPINE } from '../hooks/look'
 import { QUEUE_KEYS, cursorAfterPick, moveCursor, queueKeyAction, underCursor } from '../hooks/queue'
 
@@ -31,7 +31,7 @@ const pane = (requestId: string) =>
   }) as const
 
 /** What the engine beneath refuses, set by a test before the step it should fail: an open that rejects, a prompt it drops or one it rejects. */
-type Refusals = { open?: string; submit?: { drop: string } | { reject: string } }
+type Refusals = { open?: string; close?: string; submit?: { drop: string } | { reject: string } }
 
 type Seen = {
   refuse: Refusals
@@ -74,6 +74,7 @@ function standIn(on: On, surfaces: readonly RenderSurface[] = ['terminal']): See
   })
   on('ui.close', (_, e) => {
     seen.closes.push(e)
+    if (seen.refuse.close !== undefined) throw new Error(seen.refuse.close)
     openIds.delete(e.id)
     waiting.get(e.id)?.()
     waiting.delete(e.id)
@@ -153,7 +154,7 @@ test('queue returns the ids at once in call order, without any press, and opens 
 test('queue is registered beside ask', async ($, on) => {
   const { seen } = await session(on, $)
 
-  expect(seen.tools.map(tool => tool.name).sort()).toEqual(['ask', 'queue'])
+  expect(seen.tools.map(tool => tool.name).sort()).toEqual(['ask', 'pending', 'queue'])
 })
 
 test('twenty open questions after the call are accepted, a twenty-first is refused naming questions and the limit, and nothing is stored', async ($, on) => {
@@ -1153,4 +1154,296 @@ test('the queue tool tells the model that the owner may dismiss a question and t
   const description = seen.tools.find(tool => tool.name === 'queue')?.description
 
   expect(description).toContain('{"pending_answer":{"id":"<question id>","dismissed":true}}')
+})
+
+const PENDING = 'mcp__question-round__pending'
+
+/** Calls `pending` as the model does; the input may be malformed on purpose. */
+const pending = ($: Engine, input: object = {}, id = 'toolu_p') => $.tool.run({ tool: PENDING, tool_use_id: id, questions: [], ...input })
+
+const given = (id: string, choice: string) => ({ id, choice })
+const dismissed = (id: string) => ({ id, dismissed: true as const })
+
+test('a pending call with no withdraw, or an empty one, or ids that are open, is valid and names what to withdraw', () => {
+  const open = [named('a'), named('b')]
+
+  expect(parsePending({}, open)).toEqual({ isValid: true, withdraw: [] })
+  expect(parsePending({ withdraw: [] }, open)).toEqual({ isValid: true, withdraw: [] })
+  expect(parsePending({ withdraw: ['b'] }, open)).toEqual({ isValid: true, withdraw: ['b'] })
+})
+
+test('a withdraw id that is not open is refused naming its place and the id', () => {
+  const parsed = parsePending({ withdraw: ['a', 'gone'] }, [named('a'), named('b')])
+
+  expect(parsed).toMatchObject({ isValid: false, field: 'withdraw[1]' })
+  expect(parsed.isValid ? '' : parsed.message).toContain('gone')
+})
+
+test('a withdraw whose first id is not open is refused naming withdraw[0] and the id, though a later one is open', () => {
+  const parsed = parsePending({ withdraw: ['gone', 'a'] }, [named('a'), named('b')])
+
+  expect(parsed).toMatchObject({ isValid: false, field: 'withdraw[0]' })
+  expect(parsed.isValid ? '' : parsed.message).toContain('gone')
+})
+
+test('unrecording an answer takes out the entry that matches the whole answer and keeps a later one for the same question', () => {
+  const earlier = given('a', 'x')
+  const later = given('a', 'y')
+
+  expect(unrecordAnswer([earlier, later], earlier)).toEqual([later])
+  expect(unrecordAnswer([given('a', 'x'), dismissed('a')], dismissed('a'))).toEqual([given('a', 'x')])
+})
+
+test('a withdraw that is not a list, or holds an id that is not a string, is refused naming the field', () => {
+  const open = [named('a')]
+
+  expect(parsePending({ withdraw: 'a' }, open)).toMatchObject({ isValid: false, field: 'withdraw' })
+  expect(parsePending({ withdraw: ['a', 3] }, open)).toMatchObject({ isValid: false, field: 'withdraw[1]' })
+})
+
+test('the 101st recorded answer drops the oldest, and the 100 kept stay in the order given', () => {
+  const first = Array.from({ length: 100 }, (_, index) => given(`q${index}`, 'a'))
+  const recorded = recordAnswer(first, dismissed('last'))
+
+  expect(recorded).toHaveLength(100)
+  expect(recorded[0]).toEqual(given('q1', 'a'))
+  expect(recorded.at(-1)).toEqual(dismissed('last'))
+  expect(recorded.slice(0, 99)).toEqual(first.slice(1))
+})
+
+test('the pending text lists the open questions as queued and the answers in the order given', () => {
+  const open = [named('q1'), named('q2')]
+  const text = pendingText(open, [given('a', 'x'), dismissed('b')])
+
+  expect(text).toBe(`{"open":[${JSON.stringify(open[0])},${JSON.stringify(open[1])}],"answered":[{"id":"a","choice":"x"},{"id":"b","dismissed":true}]}`)
+})
+
+test('pending is registered at session start, always offered, with an input schema', async ($, on) => {
+  const { seen } = await session(on, $)
+  const tool = seen.tools.find(each => each.name === 'pending')
+
+  expect(tool?.isDeferred).toBe(false)
+  expect(tool?.inputSchema).toMatchObject({ type: 'object' })
+})
+
+test('pending on an empty queue returns no open question and no answer, and closes no pane', async ($, on) => {
+  const { seen } = await session(on, $)
+
+  expect(sentText(await pending($))).toBe('{"open":[],"answered":[]}')
+  expect(seen.closes).toHaveLength(0)
+})
+
+test('pending returns the open questions as queued, and no answers for a queue stored without the record', async ($, on) => {
+  const written = writesOf(on)
+  const { clock } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second')] })
+  await clock.settle()
+
+  expect(sentText(await pending($))).toBe(JSON.stringify({ open: [named('first'), named('second')], answered: [] }))
+  expect(written.every(value => !JSON.stringify(value).includes('answered'))).toBe(true)
+})
+
+test('pending returns a pick and a dismissal that reached the model in the order given, and neither is open', async ($, on) => {
+  const { clock } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second'), named('third')] })
+  await clock.settle()
+  const ui = await drawnWithKeys($, true)
+
+  await pressDismiss(ui, 1)
+  await clock.settle()
+  await pressLabelled(ui, 'first-b')
+  await clock.settle()
+
+  expect(sentText(await pending($))).toBe(JSON.stringify({ open: [named('third')], answered: [dismissed('second'), given('first', 'b')] }))
+  await ui.unmount()
+})
+
+test('pending leaves out an answer whose push was refused, and the question is open', async ($, on) => {
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second')] })
+  await clock.settle()
+  const ui = await drawnWithKeys($, true)
+  await pressLabelled(ui, 'first-a')
+  await clock.settle()
+  seen.refuse.submit = { drop: 'busy' }
+
+  await pressLabelled(ui, 'second-a')
+  await clock.settle()
+
+  expect(sentText(await pending($))).toBe(JSON.stringify({ open: [named('second')], answered: [given('first', 'a')] }))
+  await ui.unmount()
+})
+
+test('the answers given stay after a question is queued, and a later pick is recorded after them', async ($, on) => {
+  const { clock } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second')] })
+  await clock.settle()
+  const ui = await drawnWithKeys($, true)
+  await pressLabelled(ui, 'first-a')
+  await clock.settle()
+
+  expect(sentText(await pending($))).toBe(JSON.stringify({ open: [named('second')], answered: [given('first', 'a')] }))
+  await queue($, { questions: [named('third')] }, 'toolu_q2')
+  await clock.settle()
+  expect(sentText(await pending($))).toBe(JSON.stringify({ open: [named('second'), named('third')], answered: [given('first', 'a')] }))
+  await pressLabelled(ui, 'third-a')
+  await clock.settle()
+
+  expect(sentText(await pending($))).toBe(JSON.stringify({ open: [named('second')], answered: [given('first', 'a'), given('third', 'a')] }))
+  await ui.unmount()
+})
+
+test('the answers given stay when a queue call fails after its questions were stored', async ($, on) => {
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second')] })
+  await clock.settle()
+  const ui = await drawnWithKeys($, true)
+  await pressLabelled(ui, 'first-a')
+  await clock.settle()
+  seen.refuse.open = 'no seat for the pane'
+
+  const failed = await queue($, { questions: [named('third')] }, 'toolu_q2')
+  await clock.settle()
+
+  expect(failed.deny).toContain('the queue failed')
+  expect(sentText(await pending($))).toBe(JSON.stringify({ open: [named('second')], answered: [given('first', 'a')] }))
+  await ui.unmount()
+})
+
+test('withdrawing one of two open questions takes it out of the pane without a push or an answer, and the result holds the other', async ($, on) => {
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second')] })
+  await clock.settle()
+  const ui = await drawnWithKeys($, true)
+
+  const result = await pending($, { withdraw: ['first'] })
+  await clock.settle()
+
+  expect(sentText(result)).toBe(JSON.stringify({ open: [named('second')], answered: [] }))
+  expect(await titlesOf(ui)).toEqual(['Title second'])
+  expect(seen.prompts).toHaveLength(0)
+  expect(seen.closes).toHaveLength(0)
+  await ui.unmount()
+})
+
+test('withdrawing with an empty list changes nothing and returns the text', async ($, on) => {
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('first')] })
+  await clock.settle()
+
+  expect(sentText(await pending($, { withdraw: [] }))).toBe(JSON.stringify({ open: [named('first')], answered: [] }))
+  expect(seen.closes).toHaveLength(0)
+})
+
+test('withdrawing the question under the cursor puts the cursor on the recommended option of the question now at that place', async ($, on) => {
+  const { ui, clock } = await queuedWithCursor($, on, 2, [named('first'), named('middle'), named('last', { recommended: 'b' })])
+
+  await pending($, { withdraw: ['middle'] })
+  await clock.settle()
+
+  expect(await spineRows(ui)).toEqual(['▌ ● last-b recommended'])
+  await ui.unmount()
+})
+
+test('withdrawing the question under the cursor puts the cursor on the first option of the question now at that place when it recommends none', async ($, on) => {
+  const { ui, clock } = await queuedWithCursor($, on, 2, [named('first'), named('middle'), named('last')])
+
+  await pending($, { withdraw: ['middle'] })
+  await clock.settle()
+
+  expect(await spineRows(ui)).toEqual(['▌ ○ last-a'])
+  await ui.unmount()
+})
+
+test('withdrawing a question before the cursor leaves the cursor on the option it was on', async ($, on) => {
+  const { ui, clock } = await queuedWithCursor($, on, 3, [named('first'), named('second')])
+
+  await pending($, { withdraw: ['first'] })
+  await clock.settle()
+
+  expect(await spineRows(ui)).toEqual(['▌ ○ second-b'])
+  await ui.unmount()
+})
+
+test('withdrawing every open question closes the pane and returns the empty text', async ($, on) => {
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second')] })
+  await clock.settle()
+
+  const result = await pending($, { withdraw: ['second', 'first'] })
+  await clock.settle()
+
+  expect(sentText(result)).toBe('{"open":[],"answered":[]}')
+  expect(seen.closes).toEqual([expect.objectContaining({ id: PENDING_PANE_ID })])
+  expect(seen.prompts).toHaveLength(0)
+})
+
+test('withdrawing with the first id not open and a later one open is refused naming withdraw[0], and the open one stays', async ($, on) => {
+  const { clock } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second')] })
+  await clock.settle()
+
+  const refused = await pending($, { withdraw: ['gone', 'first'] })
+
+  expect(refused.deny).toContain('withdraw[0]')
+  expect(refused.deny).toContain('gone')
+  expect(sentText(await pending($))).toBe(JSON.stringify({ open: [named('first'), named('second')], answered: [] }))
+})
+
+test('a pane that cannot close after a withdrawal emptied the queue still returns the text, and tells the owner', async ($, on) => {
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('first')] })
+  await clock.settle()
+  seen.refuse.close = 'no pane to close'
+
+  const result = await pending($, { withdraw: ['first'] })
+  await clock.settle()
+
+  expect(result.deny).toBeUndefined()
+  expect(sentText(result)).toBe('{"open":[],"answered":[]}')
+  expect(seen.toasts).toHaveLength(1)
+  // The reason is the engine's own text for the rejected close.
+  expect(seen.toasts[0]).toContain('ui.close')
+  expect(sentText(await pending($))).toBe('{"open":[],"answered":[]}')
+})
+
+test('withdrawing an id that is not open is refused naming it, and every question stays open', async ($, on) => {
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second')] })
+  await clock.settle()
+  const ui = await drawnWithKeys($, true)
+
+  const refused = await pending($, { withdraw: ['first', 'gone'] })
+  await clock.settle()
+
+  expect(refused.deny).toContain('withdraw[1]')
+  expect(refused.deny).toContain('gone')
+  expect(await titlesOf(ui)).toEqual(['Title first', 'Title second'])
+  expect(seen.closes).toHaveLength(0)
+  await ui.unmount()
+})
+
+test('a withdraw that is not a list is refused naming the field', async ($, on) => {
+  await session(on, $)
+
+  const refused = await pending($, { withdraw: 'first' })
+
+  expect(refused.deny).toContain('withdraw')
+})
+
+test('the pending tool tells the model its result, withdraw, and that it can reread after a compaction', async ($, on) => {
+  const { seen } = await session(on, $)
+  const description = seen.tools.find(tool => tool.name === 'pending')?.description ?? ''
+
+  expect(description).toContain('open')
+  expect(description).toContain('answered')
+  expect(description).toContain('withdraw')
+  expect(description).toContain('compaction')
+})
+
+test('the queue tool tells the model it can call pending to reread', async ($, on) => {
+  const { seen } = await session(on, $)
+  const description = seen.tools.find(tool => tool.name === 'queue')?.description
+
+  expect(description).toContain('call `pending`')
 })

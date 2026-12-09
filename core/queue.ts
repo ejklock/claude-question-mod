@@ -7,6 +7,7 @@ import type { Question, Violation } from './round'
 export const MOST_OPEN = 20
 
 const ROOT = 'queue'
+const PENDING_ROOT = 'pending'
 
 /** The JSON Schema of a call that queues questions, which the model reads and the validation checks. Cross-field rules live in `parseQueue`. */
 export const queueSchema = Type.Object({
@@ -19,8 +20,8 @@ export type QueueCall = Static<typeof queueSchema>
 /** The questions to add, or the path of the first field that broke the contract and why. */
 export type ParsedQueue = { isValid: true; questions: Question[] } | ({ isValid: false } & Violation)
 
-/** What one pick or dismissal changes: the questions still open, the text to push to the model, and the question taken out with its place in the queue. */
-export type Picked = { open: Question[]; text: string; question: Question; index: number }
+/** What one pick or dismissal changes: the questions still open, the text to push to the model, the question taken out with its place in the queue, and the answer to record once it reaches the model. */
+export type Picked = { open: Question[]; text: string; question: Question; index: number; given: Answered }
 
 /** The first id a queued question repeats, among the ids already open and the ones the call queued before it. */
 function repeatedId(open: readonly Question[], questions: readonly Question[]): Violation | undefined {
@@ -100,7 +101,7 @@ export function pick(open: readonly Question[], id: string, choice: string): Pic
   const asked = open[index]
   if (asked === undefined || !asked.options.some(option => option.id === choice)) return undefined
 
-  return { open: open.filter(question => question.id !== id), text: answerText(id, choice), question: asked, index }
+  return { open: open.filter(question => question.id !== id), text: answerText(id, choice), question: asked, index, given: { id, choice } }
 }
 
 /**
@@ -125,7 +126,7 @@ export function dismiss(open: readonly Question[], id: string): Picked | undefin
   const asked = open[index]
   if (asked === undefined) return undefined
 
-  return { open: open.filter(question => question.id !== id), text: dismissalText(id), question: asked, index }
+  return { open: open.filter(question => question.id !== id), text: dismissalText(id), question: asked, index, given: { id, dismissed: true } }
 }
 
 /**
@@ -163,4 +164,74 @@ export function withoutQuestions(open: readonly Question[], added: readonly Ques
  */
 export function queuedText(questions: readonly Question[]): string {
   return JSON.stringify({ queued: questions.map(question => question.id) })
+}
+
+/** The JSON Schema of a call that rereads the queue and may withdraw questions from it. */
+export const pendingSchema = Type.Object({
+  withdraw: Type.Optional(Type.Array(Type.String())),
+})
+
+/** An answer that reached the model: the option picked, or the dismissal. */
+export type Answered = { id: string; choice: string } | { id: string; dismissed: true }
+
+/** The most answers the queue keeps for `pending` to return: the most recent ones. */
+export const MOST_ANSWERED = 100
+
+/** The ids of the questions to withdraw, or the path of the first field that broke the contract and why. */
+export type ParsedPending = { isValid: true; withdraw: string[] } | ({ isValid: false } & Violation)
+
+/**
+ * Parses the pending tool's input into the ids of the open questions to withdraw.
+ *
+ * @param {unknown} input - The tool call's input as the model sent it.
+ * @param {readonly Question[]} open - The questions still waiting for an answer.
+ * @returns {ParsedPending} The ids to withdraw (none when `withdraw` is absent or empty), or the field path and message of the first violation: a field of the wrong type, or the first id that is not open.
+ */
+export function parsePending(input: unknown, open: readonly Question[]): ParsedPending {
+  if (!Check(pendingSchema, input)) {
+    const violation = schemaViolation(Errors(pendingSchema, input), PENDING_ROOT)
+
+    return { isValid: false, field: violation?.field ?? PENDING_ROOT, message: violation?.message ?? 'is not a pending call' }
+  }
+  const withdraw = input.withdraw ?? []
+  const openIds = new Set(open.map(question => question.id))
+  const missing = withdraw.findIndex(id => !openIds.has(id))
+  if (missing >= 0) return { isValid: false, field: `withdraw[${missing}]`, message: `is not an open question: ${withdraw[missing]}` }
+
+  return { isValid: true, withdraw }
+}
+
+/**
+ * Adds an answer that reached the model to the record, keeping the most recent ones.
+ *
+ * @param {readonly Answered[]} answered - The answers recorded so far, oldest first.
+ * @param {Answered} given - The answer to record.
+ * @returns {Answered[]} The record with the answer last, at most `MOST_ANSWERED` long.
+ */
+export function recordAnswer(answered: readonly Answered[], given: Answered): Answered[] {
+  return [...answered, given].slice(-MOST_ANSWERED)
+}
+
+/**
+ * Takes an answer that did not reach the model out of the record again: the latest entry that is the same answer, the same question with the same pick or the same dismissal.
+ *
+ * @param {readonly Answered[]} answered - The answers recorded so far, oldest first.
+ * @param {Answered} given - The answer to take out.
+ * @returns {Answered[]} The record without that entry.
+ */
+export function unrecordAnswer(answered: readonly Answered[], given: Answered): Answered[] {
+  const index = answered.findLastIndex(each => each.id === given.id && ('choice' in each ? 'choice' in given && each.choice === given.choice : !('choice' in given)))
+
+  return index < 0 ? [...answered] : [...answered.slice(0, index), ...answered.slice(index + 1)]
+}
+
+/**
+ * What the pending tool returns: the open questions as queued and the answers given, in the order given.
+ *
+ * @param {readonly Question[]} open - The questions still waiting for an answer.
+ * @param {readonly Answered[]} answered - The answers that reached the model.
+ * @returns {string} The JSON text.
+ */
+export function pendingText(open: readonly Question[], answered: readonly Answered[]): string {
+  return JSON.stringify({ open, answered })
 }

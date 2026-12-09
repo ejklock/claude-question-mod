@@ -1,8 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { ClientKeyEvent, Hook, HookFailure, On } from 'claude-code'
 
-import { MOST_OPEN, addQuestions, dismiss, parseQueue, pick, queueSchema, queuedText, restoreQuestion, withoutQuestions } from '../core/queue'
-import type { ParsedQueue, Picked } from '../core/queue'
+import { MOST_OPEN, addQuestions, dismiss, parsePending, parseQueue, pendingSchema, pendingText, pick, queueSchema, queuedText, recordAnswer, restoreQuestion, unrecordAnswer, withoutQuestions } from '../core/queue'
+import type { Answered, ParsedPending, ParsedQueue, Picked } from '../core/queue'
 import type { Question } from '../core/round'
 import type { PendingQueue } from '../types'
 import { ACCENT, NO_SPINE, OPTION_ROW_GAP, focusHint, optionRow, shortcutLine } from './look'
@@ -11,6 +11,7 @@ import { wrappedRows } from './scrollbar'
 type Host = Parameters<Hook<'ui.render'>>[0]
 
 const TOOL = 'mcp__question-round__queue'
+const PENDING_TOOL = 'mcp__question-round__pending'
 
 /** The id of the pane that lists the open questions, apart from the pane of an `ask` round. */
 export const PENDING_PANE_ID = 'question-pending'
@@ -44,9 +45,25 @@ export const queueTool = {
     'Each option the owner picks reaches you as a message of its own, one JSON line: {"pending_answer":{"id":"<question id>","choice":"<option id>"}}.',
     'The owner may also dismiss a question without answering it; that reaches you the same way, as {"pending_answer":{"id":"<question id>","dismissed":true}}.',
     'Result: JSON text {"queued":["<question id>", …]} in call order.',
+    'You can call `pending` to reread the open questions and the answers given.',
     'An invalid call returns an error naming the field, such as `questions[0].options`.',
   ].join(' '),
   inputSchema: { ...queueSchema },
+} as const
+
+/** What the pending tool is registered with: its name, what the model reads, and the schema its input is checked against. */
+export const pendingTool = {
+  name: 'pending',
+  description: [
+    'Reread the questions you queued and the answers that reached you, and withdraw questions that no longer matter.',
+    'Input: { withdraw?: string[] }, the ids of open questions to take out of the pane; with no withdraw, or an empty one, nothing is withdrawn.',
+    'Result: JSON text {"open":[…],"answered":[…]}. `open` holds the open questions as you queued them, in queue order.',
+    '`answered` holds the answers that reached you, in the order given and the 100 most recent: {"id":"<question id>","choice":"<option id>"} for a pick, {"id":"<question id>","dismissed":true} for a dismissal.',
+    'Call it after a compaction to reread what is still open and what was answered.',
+    'Every id in `withdraw` must be open: an id that is not is refused naming it, and nothing is withdrawn.',
+    'A withdrawn question leaves the pane without a message to you and is not in `answered`; the result is the text after the withdrawal.',
+  ].join(' '),
+  inputSchema: { ...pendingSchema },
 } as const
 
 /** The queue of questions the model asked and the owner has not answered; empty while none is open. */
@@ -174,6 +191,26 @@ export function cursorAfterPick(questions: readonly Question[], cursor: number |
   return picked < at.question ? kept - (questions[picked]?.options.length ?? 0) : kept
 }
 
+/**
+ * Where the cursor rests once questions have left the queue without an answer: each one withdrawn in queue order moves it as a pick of that question would.
+ *
+ * @param {readonly Question[]} questions - The open questions before the withdrawal.
+ * @param {number | undefined} cursor - The stored cursor before the withdrawal.
+ * @param {ReadonlySet<string>} ids - The ids of the questions withdrawn.
+ * @returns {number | undefined} The cursor's position among the options that remain, or the stored cursor when nothing is withdrawn.
+ */
+function cursorAfterWithdraw(questions: readonly Question[], cursor: number | undefined, ids: ReadonlySet<string>): number | undefined {
+  let rest = questions
+  let at = cursor
+  for (const asked of questions) {
+    if (!ids.has(asked.id)) continue
+    at = cursorAfterPick(rest, at, asked.id)
+    rest = rest.filter(each => each.id !== asked.id)
+  }
+
+  return at
+}
+
 /** Adds the questions to the open ones in one step, so a second call sees the first one's questions. */
 async function enqueue($: Host, input: unknown): Promise<{ parsed: ParsedQueue; open: Question[] }> {
   let parsed: ParsedQueue | undefined
@@ -187,18 +224,49 @@ async function enqueue($: Host, input: unknown): Promise<{ parsed: ParsedQueue; 
   return { parsed, open: questions }
 }
 
+/** Takes the open questions the call names out of the queue in one step, with no push and no answer recorded; a call that names one that is not open changes nothing. */
+async function withdraw($: Host, input: unknown): Promise<{ parsed: ParsedPending; queue: PendingQueue }> {
+  let parsed: ParsedPending | undefined
+  const queue = await update($, pendingQueue, state => {
+    parsed = parsePending(input, state.questions)
+    if (!parsed.isValid || parsed.withdraw.length === 0) return state
+    const ids = new Set(parsed.withdraw)
+    const gone = state.questions.filter(question => ids.has(question.id))
+
+    return queueOf(state, { questions: withoutQuestions(state.questions, gone), cursor: cursorAfterWithdraw(state.questions, state.cursor, ids) })
+  })
+  if (parsed === undefined) throw new Error('the queue was not updated')
+
+  return { parsed, queue }
+}
+
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
 /** Pushes the text into the running turn and says why it did not enter, if it did not: the engine's drop reason, or the rejection's message. */
 const refusalOf = ($: Host, text: string): Promise<string | undefined> => $.prompt.submit({ text, wait: false }).then(result => result.drop, messageOf)
 
-/** The stored queue for the open questions and the cursor: a queue with no open question stores no cursor, so the next question queued starts it at its initial position. */
-const queueOf = (questions: Question[], cursor: number | undefined): PendingQueue =>
-  questions.length === 0 || cursor === undefined ? { questions } : { questions, cursor }
+/**
+ * The stored queue for the open questions and the cursor, keeping the record of answers of the queue it replaces unless the change brings a new one.
+ *
+ * A queue with no open question stores no cursor, so the next question queued starts it at its initial position.
+ *
+ * @param {PendingQueue} state - The stored queue being replaced.
+ * @param {{ questions: Question[]; cursor: number | undefined; answered?: Answered[] }} next - The open questions, the cursor, and the record when the change alters it.
+ * @returns {PendingQueue} The queue to store.
+ */
+function queueOf(state: PendingQueue, next: { questions: Question[]; cursor: number | undefined; answered?: Answered[] }): PendingQueue {
+  const answered = next.answered ?? state.answered
+
+  return {
+    questions: next.questions,
+    ...(next.questions.length === 0 || next.cursor === undefined ? {} : { cursor: next.cursor }),
+    ...(answered === undefined ? {} : { answered }),
+  }
+}
 
 /** Puts the question of an answer or dismissal that did not reach the model back in its place with the cursor from before the pick or dismissal, tells the owner why, and draws the pane again. */
 async function giveBack($: Host, answered: Picked, reason: string, cursor: number | undefined): Promise<void> {
-  const { questions } = await update($, pendingQueue, state => queueOf(restoreQuestion(state.questions, answered.question, answered.index), cursor))
+  const { questions } = await update($, pendingQueue, state => queueOf(state, { questions: restoreQuestion(state.questions, answered.question, answered.index), cursor, answered: unrecordAnswer(state.answered ?? [], answered.given) }))
   await $.ui.toast(`your response to ${answered.question.id} did not reach the model (${reason}); the question is back in the pane`)
   await $.ui.open(openArgs(questions))
 }
@@ -220,7 +288,9 @@ async function settle($: Host, id: string, take: (open: readonly Question[]) => 
     picked = take(state.questions)
     before = state.cursor
 
-    return picked === undefined ? state : queueOf(picked.open, cursorAfterPick(state.questions, state.cursor, id))
+    return picked === undefined
+      ? state
+      : queueOf(state, { questions: picked.open, cursor: cursorAfterPick(state.questions, state.cursor, id), answered: recordAnswer(state.answered ?? [], picked.given) })
   })
   if (picked === undefined) return
   const answered = picked
@@ -252,7 +322,7 @@ async function keyed($: Host, action: QueueAction): Promise<void> {
     return
   }
   const direction = action === 'next-option' ? 'next' : 'previous'
-  await update($, pendingQueue, state => (state.questions.length === 0 ? state : { ...state, cursor: moveCursor(state.questions, state.cursor, direction) }))
+  await update($, pendingQueue, state => (state.questions.length === 0 ? state : queueOf(state, { questions: state.questions, cursor: moveCursor(state.questions, state.cursor, direction) })))
 }
 
 /**
@@ -316,7 +386,44 @@ function drawQueue($: Host, e: Parameters<Hook<'ui.render'>>[1], queue: PendingQ
 }
 
 /**
- * Serves the queue tool and draws the pending pane from the stored questions.
+ * Serves one call of the queue tool: adds its questions, opens the pane where a terminal draws it, and takes the questions out again when the pane cannot open.
+ *
+ * @param {Host} $ - The hook's engine handle.
+ * @param {unknown} input - The call's input: `{ questions }` as the model sent it.
+ * @returns A denial naming the field that broke the contract, or the ids queued.
+ */
+async function runQueue($: Host, input: unknown) {
+  const { parsed, open } = await enqueue($, input)
+  if (!parsed.isValid) return { deny: `invalid queue: ${parsed.field} ${parsed.message}` }
+  try {
+    if ((await $.session.surfaces()).includes('terminal')) await $.ui.open(openArgs(open))
+  } catch (error) {
+    await update($, pendingQueue, state => queueOf(state, { questions: withoutQuestions(state.questions, parsed.questions), cursor: state.cursor }))
+    throw error
+  }
+
+  return outcome(queuedText(parsed.questions))
+}
+
+/**
+ * Serves one call of the pending tool: withdraws the questions it names, closes the pane once none is left, and returns the open questions and the answers given.
+ *
+ * A pane that fails to close does not deny the call, since the withdrawal was applied: the owner is told and the text comes back.
+ *
+ * @param {Host} $ - The hook's engine handle.
+ * @param {unknown} input - The call's input: `{ withdraw }` when the model sent one.
+ * @returns A denial naming the field that broke the contract, or the text after the withdrawal.
+ */
+async function runPending($: Host, input: unknown) {
+  const { parsed, queue } = await withdraw($, input)
+  if (!parsed.isValid) return { deny: `invalid pending: ${parsed.field} ${parsed.message}` }
+  if (parsed.withdraw.length > 0 && queue.questions.length === 0) await $.ui.close({ id: PENDING_PANE_ID }).catch(error => $.ui.toast(messageOf(error)))
+
+  return outcome(pendingText(queue.questions, queue.answered ?? []))
+}
+
+/**
+ * Serves the queue and pending tools and draws the pending pane from the stored questions.
  *
  * @param {On} on - The hook registrar of the mod.
  */
@@ -338,16 +445,7 @@ export function registerQueue(on: On): void {
     return {}
   })
 
-  on('tool.run', { tool: TOOL }, async ($, e) => {
-    const { parsed, open } = await enqueue($, { questions: 'questions' in e ? e.questions : undefined })
-    if (!parsed.isValid) return { deny: `invalid queue: ${parsed.field} ${parsed.message}` }
-    try {
-      if ((await $.session.surfaces()).includes('terminal')) await $.ui.open(openArgs(open))
-    } catch (error) {
-      await update($, pendingQueue, state => queueOf(withoutQuestions(state.questions, parsed.questions), state.cursor))
-      throw error
-    }
+  on('tool.run', { tool: TOOL }, ($, e) => runQueue($, { questions: 'questions' in e ? e.questions : undefined })).catch((_, __, next) => ({ deny: `the queue failed: ${failureText(next.error)}` }))
 
-    return outcome(queuedText(parsed.questions))
-  }).catch((_, __, next) => ({ deny: `the queue failed: ${failureText(next.error)}` }))
+  on('tool.run', { tool: PENDING_TOOL }, ($, e) => runPending($, 'withdraw' in e ? { withdraw: e.withdraw } : {})).catch((_, __, next) => ({ deny: `the pending call failed: ${failureText(next.error)}` }))
 }

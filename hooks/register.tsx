@@ -4,7 +4,7 @@ import { acceptedAnswers, givenAnswers, parseRound, resultText, roundSchema } fr
 import type { Round, RoundResult } from '../core/round'
 import type { PendingRound } from '../types'
 import { PANE_ID, claimRound, registerPane, takeRound, waitingRound } from './pane'
-import { queueTool, registerQueue } from './queue'
+import { pendingTool, queueTool, registerQueue } from './queue'
 import { pageRows, summaryRows } from './scrollbar'
 
 type Host = Parameters<Hook<'ui.render'>>[0]
@@ -164,6 +164,7 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.tool.register({ name: 'ask', description: DESCRIPTION, inputSchema: { ...roundSchema }, isDeferred: false })
     await $.tool.register({ ...queueTool, isDeferred: false })
+    await $.tool.register({ ...pendingTool, isDeferred: false })
     await $.command.register({ name: QUESTION_COMMAND, description: COMMAND_DESCRIPTION, immediate: true })
 
     return next(e)

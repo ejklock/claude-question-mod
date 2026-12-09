@@ -24,9 +24,14 @@ export type PendingRound = {
   isSending?: true
 }
 
-/** The questions the model queued that the owner has not answered, in the order they were queued, and where the cursor stands among all their options. */
+/** An answer that reached the model: the option picked, or the dismissal. */
+export type StoredGiven = { id: string; choice: string } | { id: string; dismissed: true }
+
+/** The questions the model queued that the owner has not answered, in the order they were queued, where the cursor stands among all their options, and the answers that reached the model. */
 export type PendingQueue = {
   questions: StoredQuestion[]
+  /** The answers that reached the model, oldest first, the 100 most recent; absent in a queue stored before the record, which reads as none. */
+  answered?: StoredGiven[]
   /** The option under the cursor, counted across every open question's options in order; absent while no question is open and in a queue stored before the cursor, which then stands on the first question's start option. */
   cursor?: number
 }
