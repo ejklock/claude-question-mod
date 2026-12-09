@@ -2,7 +2,7 @@
 type: Issue
 title: The pane draws a scrollbar at its right edge when the page is taller than its room
 description: A one-column scrollbar at the pane's right edge, its thumb placed by the engine's scroll window, when the page is taller than the body.
-status: open
+status: closed
 timestamp: 2026-12-09T19:36:34Z
 ---
 
@@ -32,3 +32,7 @@ A page with a context and long descriptions can be taller than the room the pane
 ### Plan
 
 - S1: the scrollbar on the `ask` pane | files: hooks/pane.tsx, hooks/scrollbar.tsx, tests/ask.test.tsx | after: none
+
+### Outcome
+
+- 2026-12-09, owner's live smoke on a narrow terminal: the bar showed at the right edge and its thumb followed the scroll. A3 holds.

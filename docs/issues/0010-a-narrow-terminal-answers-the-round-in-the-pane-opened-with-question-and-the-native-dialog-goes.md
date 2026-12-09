@@ -2,7 +2,7 @@
 type: Issue
 title: A narrow terminal answers the round in the pane opened with /question, and the native dialog goes
 description: Below the unasked-open floor, ask waits with the pane open undrawn and /question opens it at any width; the native dialog goes.
-status: open
+status: closed
 timestamp: 2026-12-09T18:37:59Z
 ---
 
