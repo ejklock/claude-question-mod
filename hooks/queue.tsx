@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { ClientKeyEvent, Hook, HookFailure, On } from 'claude-code'
 
-import { MOST_OPEN, addQuestions, dismiss, parsePending, parseQueue, pendingSchema, pendingText, pick, queueSchema, queuedText, recordAnswer, restoreQuestion, unrecordAnswer, withoutQuestions } from '../core/queue'
+import { MOST_OPEN, addQuestions, dismiss, keptQueue, parsePending, parseQueue, pendingSchema, pendingText, pick, queueSchema, queuedText, recordAnswer, restoreQuestion, unrecordAnswer, withoutQuestions } from '../core/queue'
 import type { Answered, ParsedPending, ParsedQueue, Picked } from '../core/queue'
 import type { Question } from '../core/round'
 import type { PendingQueue } from '../types'
@@ -12,6 +12,8 @@ type Host = Parameters<Hook<'ui.render'>>[0]
 
 const TOOL = 'mcp__question-round__queue'
 const PENDING_TOOL = 'mcp__question-round__pending'
+// The name `next.origin` carries on a write the engine raises.
+const ENGINE = 'engine'
 
 /** The id of the pane that lists the open questions, apart from the pane of an `ask` round. */
 export const PENDING_PANE_ID = 'question-pending'
@@ -83,6 +85,25 @@ const paneRows = (questions: readonly Question[]) =>
   FOCUS_LINE_ROWS + HEADER_ROWS + 2 * BLOCK_GAP_ROWS + questions.reduce((rows, question) => rows + questionRows(question), 0) + Math.max(0, questions.length - 1) * QUESTION_GAP_ROWS + SHORTCUT_ROWS
 
 const openArgs = (questions: readonly Question[]) => ({ id: PENDING_PANE_ID, title: PANE_TITLE, rows: paneRows(questions), columns: PANE_COLUMNS }) as const
+
+/**
+ * Reads the queue from the store through the rules the tools hold it to, since the transcript that keeps it can be edited.
+ *
+ * @param {Host} $ - The hook's engine handle.
+ * @returns {Promise<PendingQueue>} The queue, with whatever breaks those rules left out.
+ */
+const readQueue = async ($: Host): Promise<PendingQueue> => keptQueue(await read($, pendingQueue))
+
+/**
+ * Writes the queue and keeps it with the conversation, so a resumed conversation brings it back.
+ *
+ * The last write decides whether the value comes back, so every write of the queue goes through here.
+ *
+ * @param {Host} $ - The hook's engine handle.
+ * @param {(value: PendingQueue) => PendingQueue} change - Builds the queue to store from the one stored.
+ * @returns {Promise<PendingQueue>} The queue stored.
+ */
+const writeQueue = ($: Host, change: (value: PendingQueue) => PendingQueue): Promise<PendingQueue> => update($, pendingQueue, value => change(keptQueue(value)), { lasts: 'transcript' })
 
 // A plugin tool's result must be text, a list or nothing: the engine refuses an object (seen live in 2.1.335).
 const outcome = (text: string) => ({ result: text, content: [{ type: 'text', text }] }) as const
@@ -214,7 +235,7 @@ function cursorAfterWithdraw(questions: readonly Question[], cursor: number | un
 /** Adds the questions to the open ones in one step, so a second call sees the first one's questions. */
 async function enqueue($: Host, input: unknown): Promise<{ parsed: ParsedQueue; open: Question[] }> {
   let parsed: ParsedQueue | undefined
-  const { questions } = await update($, pendingQueue, state => {
+  const { questions } = await writeQueue($, state => {
     parsed = parseQueue(input, state.questions)
 
     return parsed.isValid ? { ...state, questions: addQuestions(state.questions, parsed.questions) } : state
@@ -227,7 +248,7 @@ async function enqueue($: Host, input: unknown): Promise<{ parsed: ParsedQueue; 
 /** Takes the open questions the call names out of the queue in one step, with no push and no answer recorded; a call that names one that is not open changes nothing. */
 async function withdraw($: Host, input: unknown): Promise<{ parsed: ParsedPending; queue: PendingQueue }> {
   let parsed: ParsedPending | undefined
-  const queue = await update($, pendingQueue, state => {
+  const queue = await writeQueue($, state => {
     parsed = parsePending(input, state.questions)
     if (!parsed.isValid || parsed.withdraw.length === 0) return state
     const ids = new Set(parsed.withdraw)
@@ -266,7 +287,7 @@ function queueOf(state: PendingQueue, next: { questions: Question[]; cursor: num
 
 /** Puts the question of an answer or dismissal that did not reach the model back in its place with the cursor from before the pick or dismissal, tells the owner why, and draws the pane again. */
 async function giveBack($: Host, answered: Picked, reason: string, cursor: number | undefined): Promise<void> {
-  const { questions } = await update($, pendingQueue, state => queueOf(state, { questions: restoreQuestion(state.questions, answered.question, answered.index), cursor, answered: unrecordAnswer(state.answered ?? [], answered.given) }))
+  const { questions } = await writeQueue($, state => queueOf(state, { questions: restoreQuestion(state.questions, answered.question, answered.index), cursor, answered: unrecordAnswer(state.answered ?? [], answered.given) }))
   await $.ui.toast(`your response to ${answered.question.id} did not reach the model (${reason}); the question is back in the pane`)
   await $.ui.open(openArgs(questions))
 }
@@ -284,7 +305,7 @@ async function giveBack($: Host, answered: Picked, reason: string, cursor: numbe
 async function settle($: Host, id: string, take: (open: readonly Question[]) => Picked | undefined): Promise<void> {
   let picked: Picked | undefined
   let before: number | undefined
-  const { questions } = await update($, pendingQueue, state => {
+  const { questions } = await writeQueue($, state => {
     picked = take(state.questions)
     before = state.cursor
 
@@ -315,14 +336,14 @@ const dismissal = ($: Host, id: string): Promise<void> => settle($, id, open => 
  */
 async function keyed($: Host, action: QueueAction): Promise<void> {
   if (action === 'accept') {
-    const { questions, cursor } = await read($, pendingQueue)
+    const { questions, cursor } = await readQueue($)
     const target = underCursor(questions, cursor)
     if (target !== undefined) await answer($, target.id, target.choice)
 
     return
   }
   const direction = action === 'next-option' ? 'next' : 'previous'
-  await update($, pendingQueue, state => (state.questions.length === 0 ? state : queueOf(state, { questions: state.questions, cursor: moveCursor(state.questions, state.cursor, direction) })))
+  await writeQueue($, state => (state.questions.length === 0 ? state : queueOf(state, { questions: state.questions, cursor: moveCursor(state.questions, state.cursor, direction) })))
 }
 
 /**
@@ -398,7 +419,7 @@ async function runQueue($: Host, input: unknown) {
   try {
     if ((await $.session.surfaces()).includes('terminal')) await $.ui.open(openArgs(open))
   } catch (error) {
-    await update($, pendingQueue, state => queueOf(state, { questions: withoutQuestions(state.questions, parsed.questions), cursor: state.cursor }))
+    await writeQueue($, state => queueOf(state, { questions: withoutQuestions(state.questions, parsed.questions), cursor: state.cursor }))
     throw error
   }
 
@@ -423,6 +444,47 @@ async function runPending($: Host, input: unknown) {
 }
 
 /**
+ * Closes the pending pane when one stands, for a conversation that starts without the queue: a `/clear` ends the session with the reason `clear` and fires no `session.start`.
+ *
+ * A pane that fails to close is told to the owner, never thrown, so it cannot hold up the end of the session.
+ *
+ * @param {Host} $ - The hook's engine handle.
+ * @param {string} reason - Why the session ended.
+ * @returns {Promise<void>} Settles once the pane is closed, or the reason leaves it open.
+ */
+async function closePaneAfter($: Host, reason: string): Promise<void> {
+  if (reason !== 'clear') return
+  try {
+    if ((await $.ui.panes()).some(each => each.id === PENDING_PANE_ID)) await $.ui.close({ id: PENDING_PANE_ID })
+  } catch (error) {
+    await $.ui.toast(messageOf(error))
+  }
+}
+
+/**
+ * Brings the pending pane in step with the stored queue: opens it, unfocused and without waiting, for open questions on a terminal when it is not there, and closes it when no question is open.
+ *
+ * It runs on every `session.start`, which carries no sign of a resume, so it may close a pane left standing with nothing to list; the hook on the kept queue's own write runs it too, which covers a queue that comes back after the session started. The pane outlasts a conversation that starts empty, so it can stand with nothing to list; a kept queue that comes back needs it drawn again. A pane already there draws from the stored queue and is left as it is. A failure is told to the owner, never thrown, so it cannot hold up the session.
+ *
+ * @param {Host} $ - The hook's engine handle.
+ * @returns {Promise<void>} Settles once the pane is in step with the queue.
+ */
+export async function restorePane($: Host): Promise<void> {
+  try {
+    const { questions } = await readQueue($)
+    const isStanding = (await $.ui.panes()).some(each => each.id === PENDING_PANE_ID)
+    if (questions.length === 0) {
+      if (isStanding) await $.ui.close({ id: PENDING_PANE_ID })
+
+      return
+    }
+    if (!isStanding && (await $.session.surfaces()).includes('terminal')) await $.ui.open(openArgs(questions))
+  } catch (error) {
+    await $.ui.toast(messageOf(error))
+  }
+}
+
+/**
  * Serves the queue and pending tools and draws the pending pane from the stored questions.
  *
  * @param {On} on - The hook registrar of the mod.
@@ -430,7 +492,7 @@ async function runPending($: Host, input: unknown) {
 export function registerQueue(on: On): void {
   on('ui.render', { component: 'Pane', requestId: PENDING_PANE_ID }, async ($, e, next) => {
     if (e.surface !== 'terminal') return next(e)
-    const stored = await read($, pendingQueue)
+    const stored = await readQueue($)
     if (stored.questions.length === 0) return next(e)
 
     return drawQueue($, e, stored)
@@ -443,6 +505,20 @@ export function registerQueue(on: On): void {
     keyed($, action).catch(error => $.ui.toast(messageOf(error)))
 
     return {}
+  })
+
+  on('session.end', async ($, e, next) => {
+    await closePaneAfter($, e.reason)
+
+    return next(e)
+  })
+
+  // The engine raises the write of a kept queue that comes back on a resume: before `session.start` when a process starts, after `session.end` when it happens inside one. Whichever of this hook and the `session.start` hook first sees the terminal opens the pane, and the standing check in `restorePane` stops the second. The write of the mod itself needs no reopening. A failure to open is only toasted, and the write stands.
+  on('state.set', { plugin: 'question-round', key: 'queue' }, async ($, e, next) => {
+    const result = await next(e)
+    if (next.origin.plugin === ENGINE) await restorePane($)
+
+    return result
   })
 
   on('tool.run', { tool: TOOL }, ($, e) => runQueue($, { questions: 'questions' in e ? e.questions : undefined })).catch((_, __, next) => ({ deny: `the queue failed: ${failureText(next.error)}` }))

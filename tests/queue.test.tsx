@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { ClientKeyEvent, On, PaneCloseInput, PaneOpenArgs, PromptSubmitInput, RegisteredToolSpec, RenderSurface } from 'claude-code'
 
-import { dismiss, dismissalText, parsePending, parseQueue, pendingText, recordAnswer, restoreQuestion, unrecordAnswer } from '../core/queue'
+import { dismiss, dismissalText, keptQueue, parsePending, parseQueue, pendingText, recordAnswer, restoreQuestion, unrecordAnswer } from '../core/queue'
 import { NO_SPINE } from '../hooks/look'
 import { QUEUE_KEYS, cursorAfterPick, moveCursor, queueKeyAction, underCursor } from '../hooks/queue'
 
@@ -1446,4 +1446,370 @@ test('the queue tool tells the model it can call pending to reread', async ($, o
   const description = seen.tools.find(tool => tool.name === 'queue')?.description
 
   expect(description).toContain('call `pending`')
+})
+
+/** The options each write of the queue through the mod carries, in order: `lasts` is what keeps the value with the conversation. */
+function keptByWrites(on: On) {
+  const lasts: unknown[] = []
+  on('state.set', STORED, (_, e, next) => {
+    if (next.origin.plugin === PLUGIN) lasts.push((e as { lasts?: unknown }).lasts)
+
+    return next(e)
+  })
+
+  return lasts
+}
+
+/** Expects the writes made since `from` to be at least `count` and every one to keep the queue with the transcript. */
+const expectKeptSince = (lasts: readonly unknown[], from: number, count = 1) => {
+  const made = lasts.slice(from)
+  expect(made.length).toBeGreaterThanOrEqual(count)
+  expect(made.every(each => each === 'transcript')).toBe(true)
+}
+
+test('a queue call keeps the queue with the transcript', async ($, on) => {
+  const lasts = keptByWrites(on)
+  const { clock } = await session(on, $)
+
+  await queue($, { questions: [named('first'), named('second')] })
+  await clock.settle()
+
+  expectKeptSince(lasts, 0)
+})
+
+test('a pick keeps the queue with the transcript', async ($, on) => {
+  const lasts = keptByWrites(on)
+  const { clock } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second')] })
+  await clock.settle()
+  const ui = await drawnWithKeys($, true)
+  const before = lasts.length
+
+  await pressLabelled(ui, 'first-a')
+  await clock.settle()
+
+  expectKeptSince(lasts, before)
+  await ui.unmount()
+})
+
+test('a dismissal keeps the queue with the transcript', async ($, on) => {
+  const lasts = keptByWrites(on)
+  const { clock } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second')] })
+  await clock.settle()
+  const ui = await drawnWithKeys($, true)
+  const before = lasts.length
+
+  await pressDismiss(ui, 0)
+  await clock.settle()
+
+  expectKeptSince(lasts, before)
+  await ui.unmount()
+})
+
+test('the question given back after a refused push keeps the queue with the transcript', async ($, on) => {
+  const lasts = keptByWrites(on)
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second')] })
+  await clock.settle()
+  const ui = await drawnWithKeys($, true)
+  seen.refuse.submit = { drop: 'blocked' }
+  const before = lasts.length
+
+  await pressLabelled(ui, 'first-a')
+  await clock.settle()
+
+  expect(await titlesOf(ui)).toEqual(['Title first', 'Title second'])
+  // The pick's write and the give-back's write are two.
+  expectKeptSince(lasts, before, 2)
+  await ui.unmount()
+})
+
+test('a withdrawal through pending keeps the queue with the transcript', async ($, on) => {
+  const lasts = keptByWrites(on)
+  const { clock } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second')] })
+  await clock.settle()
+  const before = lasts.length
+
+  await pending($, { withdraw: ['first'] })
+  await clock.settle()
+
+  expectKeptSince(lasts, before)
+})
+
+test('the rollback of a queue call whose pane failed to open keeps the queue with the transcript', async ($, on) => {
+  const lasts = keptByWrites(on)
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('kept')] })
+  await clock.settle()
+  seen.refuse.open = 'no seat for the pane'
+  const before = lasts.length
+
+  const failed = await queue($, { questions: [named('new')] }, 'toolu_q2')
+  await clock.settle()
+
+  expect(failed.deny).toContain('the queue failed')
+  // The call's write and the rollback's write are two.
+  expectKeptSince(lasts, before, 2)
+})
+
+/**
+ * What a resume leaves in the store: reads show the queue as given until the mod first writes it.
+ *
+ * @param {On} on - The test's registrar.
+ * @returns {{ bring: (value: object) => void }} `bring` sets the queue the store shows from then on.
+ */
+function keptStore(on: On) {
+  let kept: object | undefined
+  on('state.get', STORED, async (_, e, next) => {
+    const result = await next(e)
+    if (kept === undefined) return result
+
+    return { value: { value: { shape: 'queue-1', value: kept }, version: result.value?.version ?? 0 } }
+  })
+  on('state.set', STORED, (_, e, next) => {
+    kept = undefined
+
+    return next(e)
+  })
+
+  return { bring: (value: object) => void (kept = value) }
+}
+
+/** Starts a session whose store shows the kept queue from the first read, as when a process starts on a resumed conversation. */
+async function startedOn($: Engine, on: On, value: object, surfaces?: readonly RenderSurface[]) {
+  const seen = standIn(on, surfaces)
+  const clock = mock.clock(on)
+  keptStore(on).bring(value)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+
+  return { seen, clock }
+}
+
+const KEPT_OPEN = { questions: [named('first'), named('second')], cursor: 3, answered: [given('old', 'a')] }
+
+// What two questions of two options each ask for: the focus line, the header, two blank rows, 7 rows a question, one blank row between them and the shortcut line.
+const TWO_QUESTIONS_ROWS = 21
+
+test('a kept queue with open questions present at the start opens the pending pane once, unfocused and without waiting', async ($, on) => {
+  const { seen } = await startedOn($, on, KEPT_OPEN)
+
+  expect(seen.opens).toHaveLength(1)
+  expect(seen.opens[0]).toMatchObject({ id: PENDING_PANE_ID, rows: TWO_QUESTIONS_ROWS })
+  expect(seen.opens[0]?.focus).toBeUndefined()
+  expect(seen.opens[0]?.wait).toBeUndefined()
+})
+
+test('a kept queue with no open question present at the start opens no pane and closes none', async ($, on) => {
+  const { seen } = await startedOn($, on, { questions: [], answered: [given('old', 'a')] })
+
+  expect(seen.opens).toHaveLength(0)
+  expect(seen.closes).toHaveLength(0)
+})
+
+test('a kept queue with open questions opens no pane at a start on a surface without the terminal', async ($, on) => {
+  const { seen } = await startedOn($, on, KEPT_OPEN, ['desktop'])
+
+  expect(seen.opens).toHaveLength(0)
+})
+
+test('the pane reopened from a kept queue draws the kept questions on the kept cursor', async ($, on) => {
+  const { clock } = await startedOn($, on, KEPT_OPEN)
+  const ui = await drawnWithKeys($, true)
+  await clock.settle()
+
+  expect(await titlesOf(ui)).toEqual(['Title first', 'Title second'])
+  expect(await spineRows(ui)).toEqual(['▌ ○ second-b'])
+  await ui.unmount()
+})
+
+test('pending returns the open questions and the answers a kept queue brought back', async ($, on) => {
+  await startedOn($, on, KEPT_OPEN)
+
+  expect(sentText(await pending($))).toBe(JSON.stringify({ open: [named('first'), named('second')], answered: [given('old', 'a')] }))
+})
+
+test('a session that starts with no open question closes the pending pane that is still placed', async ($, on) => {
+  const store = keptStore(on)
+  const { seen } = await session(on, $)
+  await queue($, { questions: [named('first')] })
+  store.bring({ questions: [] })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  expect(seen.closes.map(each => each.id)).toEqual([PENDING_PANE_ID])
+})
+
+test('a session that starts with no open question and no pending pane closes nothing', async ($, on) => {
+  const { seen } = await session(on, $)
+
+  expect(seen.closes).toHaveLength(0)
+})
+
+test('a session that starts with open questions and the pending pane already placed leaves it as it is', async ($, on) => {
+  const { seen } = await session(on, $)
+  await queue($, { questions: [named('first')] })
+  const opened = seen.opens.length
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  expect(seen.opens).toHaveLength(opened)
+  expect(seen.closes).toHaveLength(0)
+})
+
+/** What a session that ends for `reason` carries; the engine answers beneath the mod. */
+const ending = (reason: 'clear' | 'resume') => ({ reason, sessionId: 'ended', resume: { id: 'ended' } }) as const
+
+/** Answers `session.end` beneath the mod, as the engine does. */
+const answerEnd = (on: On) => on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+
+test('a /clear closes the pending pane, which the new conversation has nothing to list in', async ($, on) => {
+  answerEnd(on)
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('first')] })
+  await clock.settle()
+
+  await $.session.end(ending('clear'))
+
+  expect(seen.closes.map(each => each.id)).toEqual([PENDING_PANE_ID])
+})
+
+test('a resume leaves the pending pane open, since the kept queue comes back after the end', async ($, on) => {
+  answerEnd(on)
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('first')] })
+  await clock.settle()
+
+  await $.session.end(ending('resume'))
+
+  expect(seen.closes).toHaveLength(0)
+})
+
+test('a /clear with no pending pane closes nothing and tells nobody', async ($, on) => {
+  answerEnd(on)
+  const { seen } = await session(on, $)
+
+  await $.session.end(ending('clear'))
+
+  expect(seen.closes).toHaveLength(0)
+  expect(seen.toasts).toEqual([])
+})
+
+test('a pane that cannot close at a /clear tells the owner and does not fail the end', async ($, on) => {
+  answerEnd(on)
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('first')] })
+  await clock.settle()
+  seen.refuse.close = 'no pane to close'
+
+  const ended = await $.session.end(ending('clear'))
+
+  expect(ended).toEqual({ sessionId: 'ended' })
+  expect(seen.toasts).toHaveLength(1)
+  expect(seen.toasts[0]).toContain('ui.close')
+})
+
+const VALID_STORED = named('valid')
+const NO_OPTIONS_STORED = { id: 'broken', title: 'Title broken', options: [] }
+
+test('a kept queue reads as given when every part of it holds', () => {
+  const stored = { questions: [named('first'), named('second', { recommended: 'b' })], cursor: 3, answered: [given('old', 'a'), dismissed('older')] }
+
+  expect(keptQueue(stored)).toEqual(stored)
+})
+
+test('a kept value that is not an object, or holds no list of questions, reads as the empty queue', () => {
+  for (const value of [undefined, null, 'queue', 7, [], { questions: 'first' }, { questions: { id: 'first' } }, {}]) {
+    expect(keptQueue(value)).toEqual({ questions: [] })
+  }
+})
+
+test('a kept question that breaks the rules of a question is dropped and the valid ones stay in order', () => {
+  const brokenRecommended = { ...named('recommends-nothing'), recommended: 'zzz' }
+  const duplicatedOption = { id: 'twins', title: 'Title twins', options: [{ id: 'a', label: 'one' }, { id: 'a', label: 'two' }] }
+  const notAQuestion = 'first'
+  const noTitle = { id: 'untitled', options: named('x').options }
+
+  const read = keptQueue({ questions: [NO_OPTIONS_STORED, named('first'), brokenRecommended, duplicatedOption, notAQuestion, noTitle, null, named('second')] })
+
+  expect(read.questions).toEqual([named('first'), named('second')])
+})
+
+test('a kept id that repeats keeps the first question of that id', () => {
+  const read = keptQueue({ questions: [named('same', { recommended: 'a' }), named('other'), named('same', { recommended: 'b' })] })
+
+  expect(read.questions).toEqual([named('same', { recommended: 'a' }), named('other')])
+})
+
+test('a kept queue of more than the most open questions keeps the first ones', () => {
+  const many = Array.from({ length: MOST_OPEN + 5 }, (_, index) => named(`q${index}`))
+
+  const read = keptQueue({ questions: many })
+
+  expect(read.questions).toEqual(many.slice(0, MOST_OPEN))
+})
+
+test('a kept answer of neither shape is dropped and the others stay in order', () => {
+  const read = keptQueue({
+    questions: [],
+    answered: [given('a', 'x'), { id: 'b' }, { id: 'c', choice: 3 }, { id: 'd', dismissed: false }, 'e', null, { choice: 'x' }, dismissed('f'), { id: '', choice: 'x' }],
+  })
+
+  expect(read.answered).toEqual([given('a', 'x'), dismissed('f')])
+})
+
+test('a kept record of more than the most answers keeps the most recent ones', () => {
+  const answers = Array.from({ length: 105 }, (_, index) => given(`id${index}`, 'a'))
+
+  const read = keptQueue({ questions: [], answered: answers })
+
+  expect(read.answered).toEqual(answers.slice(-100))
+})
+
+test('a kept record that is not a list is left out', () => {
+  expect(keptQueue({ questions: [], answered: 'all' })).toEqual({ questions: [] })
+})
+
+test('a kept cursor that is not a non-negative integer is dropped, and one that is stays', () => {
+  for (const cursor of [-1, 1.5, '2', null, true, Number.POSITIVE_INFINITY]) {
+    expect(keptQueue({ questions: [named('first')], cursor })).toEqual({ questions: [named('first')] })
+  }
+  expect(keptQueue({ questions: [named('first')], cursor: 0 })).toEqual({ questions: [named('first')], cursor: 0 })
+  expect(keptQueue({ questions: [named('first')], cursor: 3 })).toEqual({ questions: [named('first')], cursor: 3 })
+})
+
+test('a kept queue holding a question without options and a valid one draws only the valid one', async ($, on) => {
+  const { clock } = await startedOn($, on, { questions: [NO_OPTIONS_STORED, VALID_STORED] })
+  const ui = await drawnWithKeys($, true)
+  await clock.settle()
+
+  expect(await titlesOf(ui)).toEqual(['Title valid'])
+  expect(await labelsOf(ui)).toEqual(['○ valid-a', '○ valid-b'])
+  await ui.unmount()
+})
+
+test('a queue call succeeds on a kept queue holding a question without options, and the broken one does not come back', async ($, on) => {
+  const store = keptStore(on)
+  const { clock } = await session(on, $)
+  store.bring({ questions: [NO_OPTIONS_STORED, VALID_STORED] })
+
+  const result = await queue($, { questions: [named('new')] }, 'toolu_after')
+  await clock.settle()
+
+  expect(sentText(result)).toBe('{"queued":["new"]}')
+  expect(sentText(await pending($))).toBe(JSON.stringify({ open: [VALID_STORED, named('new')], answered: [] }))
+})
+
+test('pending returns only the valid question of a kept queue that also holds one without options', async ($, on) => {
+  await startedOn($, on, { questions: [NO_OPTIONS_STORED, VALID_STORED] })
+
+  expect(sentText(await pending($))).toBe(JSON.stringify({ open: [VALID_STORED], answered: [] }))
+})
+
+test('a kept queue whose only question has no options opens no pane', async ($, on) => {
+  const { seen } = await startedOn($, on, { questions: [NO_OPTIONS_STORED] })
+
+  expect(seen.opens).toHaveLength(0)
 })

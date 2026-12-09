@@ -235,3 +235,47 @@ export function unrecordAnswer(answered: readonly Answered[], given: Answered): 
 export function pendingText(open: readonly Question[], answered: readonly Answered[]): string {
   return JSON.stringify({ open, answered })
 }
+
+const answeredSchema = Type.Union([
+  Type.Object({ id: Type.String({ minLength: 1 }), choice: Type.String({ minLength: 1 }) }),
+  Type.Object({ id: Type.String({ minLength: 1 }), dismissed: Type.Literal(true) }),
+])
+
+/** The queue as stored: the open questions, the answers that reached the model, and the cursor. */
+export type KeptQueue = { questions: Question[]; answered?: Answered[]; cursor?: number }
+
+/** The questions of a stored list that hold the rules of a question, each id once and at most `MOST_OPEN`, in the order stored. */
+function keptQuestions(stored: unknown): Question[] {
+  if (!Array.isArray(stored)) return []
+  const ids = new Set<string>()
+  const open: Question[] = []
+  for (const each of stored) {
+    if (!Check(questionSchema, each) || questionViolation(each, 'question') !== undefined || ids.has(each.id)) continue
+    ids.add(each.id)
+    open.push(each)
+    if (open.length === MOST_OPEN) break
+  }
+
+  return open
+}
+
+/**
+ * The queue a stored value stands for.
+ *
+ * The transcript that keeps the queue can be edited, so a stored value is read through the rules the tools hold the queue to rather than trusted: a question that breaks them is dropped, a repeated id keeps the first, the open questions and the record are capped, an answer of neither shape is dropped, and a cursor that is not a non-negative integer is left out.
+ *
+ * @param {unknown} value - What the store holds.
+ * @returns {KeptQueue} The queue; the empty one when the value is not an object.
+ */
+export function keptQueue(value: unknown): KeptQueue {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return { questions: [] }
+  const stored: unknown = Reflect.get(value, 'answered')
+  const cursor: unknown = Reflect.get(value, 'cursor')
+  const answered = Array.isArray(stored) ? stored.filter((each): each is Answered => Check(answeredSchema, each)).slice(-MOST_ANSWERED) : undefined
+
+  return {
+    questions: keptQuestions(Reflect.get(value, 'questions')),
+    ...(answered === undefined ? {} : { answered }),
+    ...(typeof cursor === 'number' && Number.isInteger(cursor) && cursor >= 0 ? { cursor } : {}),
+  }
+}
