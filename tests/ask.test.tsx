@@ -6,6 +6,7 @@ import { acceptedAnswers, givenAnswers, roundSchema } from '../core/round'
 import type { Round } from '../core/round'
 import { choose, keyAction, paneKeyAction, startPending, step } from '../hooks/pane'
 import type { PaneAction } from '../hooks/pane'
+import { thumbPlacement } from '../hooks/scrollbar'
 import type { PendingRound } from '../types'
 
 const PLUGIN = 'question-round'
@@ -70,6 +71,8 @@ function standIn(on: On, seat: Seat, refusal?: string, surfaces: readonly Render
     return { value: { command: e.name } }
   })
   on('session.surfaces', () => ({ value: surfaces }))
+  // The window moves where the move asks.
+  on('ui.scroll', () => ({}))
   // What the engine prints for a command no hook serves.
   on('command.run', () => ({ text: 'no hook served the command' }))
   on('ui.toast', (_, e) => {
@@ -1223,8 +1226,11 @@ test('the buttons of a page and of the summary are drawn at least two cells apar
   await ui.unmount()
 })
 
-/** The pane as the engine draws it at a body width, with or without the keyboard. */
-const drawnAt = ($: Engine, bodyColumns: number, isFocused = true) => $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns, isFocused } })
+/** A body tall enough to show any page whole, so a layout test reads the page and not a scrollbar beside it. */
+const WHOLE_PAGE_BODY = { offset: 0, bodyRows: 500 }
+
+/** The pane as the engine draws it at a body width, with or without the keyboard, its body tall enough to show a page whole. */
+const drawnAt = ($: Engine, bodyColumns: number, isFocused = true) => $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns, isFocused, scroll: WHOLE_PAGE_BODY } })
 
 /** Whether a child is the Button of an option: the only buttons that carry a digit for a hotkey. */
 const isOptionButton = (child: unknown) => isNode(child) && child.type === 'Button' && /^[1-9]$/.test(String(child.props?.['hotkey']))
@@ -1964,4 +1970,164 @@ test('the summary still decides the rows when it is taller than every page', asy
   const [withContext, without] = await askedFor($, on, { questions: many({ context: 'one\ntwo' }) }, { questions: many({}) })
 
   expect(withContext).toBe(without)
+})
+
+/** The track and thumb rows a mounted pane draws at its right edge, top to bottom: `│` for the track and `┃` for the thumb. */
+const barOf = async (ui: Pane) => (await ui.findAll({ type: 'Text' })).map(text => text.text).filter(text => text === '│' || text === '┃')
+
+/** Where the thumb sits in a drawn bar: the column's rows, the first thumb row and the thumb's length. */
+const thumbIn = (bar: readonly string[]) => ({ rows: bar.length, first: bar.indexOf('┃'), length: bar.filter(row => row === '┃').length })
+
+/** The pane drawn with its window over the page: `offset` rows scrolled, `bodyRows` shown. */
+const scrolledTo = ($: Engine, offset: number, bodyRows: number) => $.ui.mount({ ...PANE, props: { ...PANE.props, scroll: { offset, bodyRows } } })
+
+/** A page whose context and six options with their descriptions are far taller than ten rows. */
+const longRound = (): Round => ({
+  questions: [{ id: 'q1', title: 'Which pipeline?', context: CONTEXT.repeat(4), options: sixOptions.map(option => ({ ...option, description: LONG_DESCRIPTION })) }],
+})
+
+/** The engine telling the mod how many rows the tree has, as it does when the person scrolls the pane. */
+const reportRows = ($: Engine, offset: number, bodyRows: number, contentRows: number) =>
+  $.ui.scroll({ component: 'Pane', requestId: PANE_ID, offset, by: offset, bodyRows, contentRows, origin: { kind: 'person' } })
+
+const THUMB_CASES: ReadonlyArray<readonly [contentRows: number, bodyRows: number, offset: number, first: number, length: number]> = [
+  [40, 20, 0, 0, 10],
+  [40, 20, 20, 30, 10],
+  [40, 20, 10, 15, 10],
+  [1000, 20, 0, 0, 1],
+  [21, 20, 1, 2, 19],
+]
+
+for (const [contentRows, bodyRows, offset, first, length] of THUMB_CASES) {
+  test(`a thumb for ${contentRows} rows seen through ${bodyRows} at offset ${offset} starts at row ${first} and is ${length} rows long`, () => {
+    expect(thumbPlacement(contentRows, bodyRows, offset)).toEqual({ first, length })
+  })
+}
+
+test('a thumb at the end of the content ends on the last row of the window', () => {
+  for (const [contentRows, bodyRows] of [[21, 20], [40, 20], [1000, 20], [33, 7]] as const) {
+    const placement = thumbPlacement(contentRows, bodyRows, contentRows - bodyRows)
+
+    expect((placement?.first ?? 0) + (placement?.length ?? 0), `${contentRows} rows through ${bodyRows}`).toBe(contentRows)
+  }
+})
+
+test('content that fits the window has no thumb', () => {
+  expect(thumbPlacement(20, 20, 0)).toBeUndefined()
+  expect(thumbPlacement(5, 20, 0)).toBeUndefined()
+})
+
+test('a page taller than the body draws a track as tall as the window reaches, with the thumb inside the visible rows', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, longRound())
+  await clock.settle()
+  const top = await scrolledTo($, 0, 10)
+  const atTop = thumbIn(await barOf(top))
+  await top.unmount()
+  const lower = await scrolledTo($, 7, 10)
+  const atSeven = thumbIn(await barOf(lower))
+
+  expect(atTop.rows).toBe(10)
+  expect(atTop.first).toBe(0)
+  expect(atTop.length).toBeGreaterThanOrEqual(1)
+  expect(atTop.length).toBeLessThan(10)
+  expect(atSeven.rows).toBe(17)
+  expect(atSeven.first).toBeGreaterThan(7)
+  expect(atSeven.first + atSeven.length).toBeLessThanOrEqual(17)
+  beneath.endBy('person')
+  await answer
+  await lower.unmount()
+})
+
+test('the thumb is in the accent and the track in the default foreground', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, longRound())
+  await clock.settle()
+  const ui = await scrolledTo($, 3, 10)
+
+  const bars = (await ui.findAll({ type: 'Text' })).filter(text => text.text === '│' || text.text === '┃')
+  expect(bars.some(text => text.text === '┃')).toBe(true)
+  for (const text of bars) expect(text.props['color'], text.text).toBe(text.text === '┃' ? ACCENT : undefined)
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('the row count the engine reports takes the place of the estimate on the next draw', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, longRound())
+  await clock.settle()
+  const before = await scrolledTo($, 5, 10)
+  const estimated = thumbIn(await barOf(before))
+  await before.unmount()
+  await reportRows($, 5, 10, 25)
+  const after = await scrolledTo($, 5, 10)
+
+  expect(estimated.length).not.toBe(4)
+  expect(thumbIn(await barOf(after))).toEqual({ rows: 15, first: 7, length: 4 })
+  beneath.endBy('person')
+  await answer
+  await after.unmount()
+})
+
+test('a row count the engine reported for one page is not used for the next page', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const round: Round = { questions: [longRound().questions[0] as Round['questions'][number], { id: 'q2', title: 'Pick', options: twoOptions }] }
+  const answer = ask($, round)
+  await clock.settle()
+  const before = await scrolledTo($, 0, 10)
+  await before.unmount()
+  await reportRows($, 0, 10, 1000)
+  const first = await scrolledTo($, 0, 10)
+  const reported = thumbIn(await barOf(first))
+  await next(first, 1)
+  await first.unmount()
+  const second = await scrolledTo($, 0, 10)
+
+  expect(reported.length).toBe(1)
+  expect(thumbIn(await barOf(second)).length).toBeGreaterThan(1)
+  beneath.endBy('person')
+  await answer
+  await second.unmount()
+})
+
+test('a page that fits the body draws no track and no thumb', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, { questions: [{ id: 'q1', title: 'Pick', options: twoOptions }] })
+  await clock.settle()
+  const ui = await scrolledTo($, 0, 40)
+
+  expect(await barOf(ui)).toEqual([])
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('the summary of a two-question round that fits the body draws no track and no thumb', async ($, on) => {
+  const { beneath, clock, store } = await session(on, $, 'drawn')
+  store.leaveState(pressed(OPEN_ROUND, keysOf('end')))
+  const answer = ask($, OPEN_ROUND)
+  await clock.settle()
+  const ui = await scrolledTo($, 0, 40)
+
+  expect(await barOf(ui)).toEqual([])
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('the summary taller than the body draws the same track and thumb as a page', async ($, on) => {
+  const { beneath, clock, store } = await session(on, $, 'drawn')
+  store.leaveState(pressed(OPEN_ROUND, keysOf('end')))
+  const answer = ask($, OPEN_ROUND)
+  await clock.settle()
+  const ui = await scrolledTo($, 2, 8)
+
+  const placed = thumbIn(await barOf(ui))
+  expect(placed.rows).toBe(10)
+  expect(placed.first).toBeGreaterThanOrEqual(2)
+  expect(placed.length).toBeGreaterThanOrEqual(1)
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
 })

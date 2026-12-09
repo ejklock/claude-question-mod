@@ -6,6 +6,7 @@ import type { Answer, Question, Round } from '../core/round'
 import type { PendingRound } from '../types'
 import { drawPage, drawSummary } from './draw'
 import type { Presses } from './draw'
+import { pageRows, summaryRows, withScrollbar, wrapAt } from './scrollbar'
 
 type Host = Parameters<Hook<'ui.render'>>[0]
 
@@ -236,10 +237,30 @@ export async function waitingRound($: Host): Promise<PendingRound | undefined> {
 
 const FOCUS_HINT = 'Click here or press ctrl+x tab to answer'
 
+/** The rows the engine last counted in the tree of the page it drew, and which page that was. */
+let counted: { page: string; rows: number } | undefined
+
+/** Names the page of a round that is open, so a count made for one page is never used for another. */
+const pageKey = (pending: PendingRound) => `${pending.callId}:${pending.page}`
+
+/**
+ * The rows the tree of the page shown has: the engine's last count for this page when the person has scrolled it, else an estimate from the text wrapped at the body's width.
+ *
+ * @param {PendingRound} pending - The stored round.
+ * @param {Question | undefined} question - The question on the page, none on the summary.
+ * @param {number} bodyColumns - The columns of the pane's body.
+ * @returns {number} The rows.
+ */
+function contentRowsOf(pending: PendingRound, question: Question | undefined, bodyColumns: number): number {
+  if (counted?.page === pageKey(pending)) return counted.rows
+
+  return question === undefined ? summaryRows(pending.round) : pageRows(question, wrapAt(bodyColumns))
+}
+
 /**
  * Draws the page or the summary the stored round is on.
  *
- * While the person has not given the pane the keyboard, a highlighted first line says how to give it the keys; the line goes once the engine reports the pane focused.
+ * While the person has not given the pane the keyboard, a highlighted first line says how to give it the keys; the line goes once the engine reports the pane focused. A page taller than the body gets a scrollbar at its right edge.
  *
  * @param {Host} $ - The hook's engine handle.
  * @param {Parameters<Hook<'ui.render'>>[1]} e - The render event of the pane, its props saying whether the pane has the keyboard.
@@ -263,12 +284,16 @@ function drawRound($: Host, e: Parameters<Hook<'ui.render'>>[1], pending: Pendin
     </Text>
   )
 
-  return (
+  const page = (
     <Box flexDirection="column">
       {focusHint}
       {question === undefined ? drawSummary(drawing) : drawPage(drawing, question)}
     </Box>
   )
+  if (e.component !== 'Pane') return page
+  const { scroll, bodyColumns } = e.props
+
+  return withScrollbar(elements, { ...scroll, contentRows: contentRowsOf(pending, question, bodyColumns) }, page)
 }
 
 /**
@@ -283,6 +308,14 @@ export function registerPane(on: On): void {
     if (current === undefined) return next(e)
 
     return drawRound($, e, current)
+  })
+
+  // The engine counts the tree's rows when the person moves the window; the next draw sizes the thumb by that count.
+  on('ui.scroll', { component: 'Pane', requestId: PANE_ID }, async ($, e, next) => {
+    const { current } = await read($, pendingRound)
+    if (current !== undefined) counted = { page: pageKey(current), rows: e.contentRows }
+
+    return next(e)
   })
 
   on('ui.key', { component: 'Pane', requestId: PANE_ID, key: PANE_KEYS }, ($, e, next) => {

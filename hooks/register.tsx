@@ -1,10 +1,11 @@
 import type { Hook, HookFailure, Register } from 'claude-code'
 
 import { acceptedAnswers, givenAnswers, parseRound, resultText, roundSchema } from '../core/round'
-import type { Option, Question, Round, RoundResult } from '../core/round'
+import type { Round, RoundResult } from '../core/round'
 import type { PendingRound } from '../types'
 import { PANE_ID, claimRound, registerPane, takeRound, waitingRound } from './pane'
 import { queueTool, registerQueue } from './queue'
+import { pageRows, summaryRows } from './scrollbar'
 
 type Host = Parameters<Hook<'ui.render'>>[0]
 
@@ -20,32 +21,6 @@ const ALREADY_SHOWN = 'the question pane is already open'
 const OPENED = 'the question pane is open'
 // How long a round that waits for its pane to be placed lets pass between two looks at it.
 const PLACEMENT_POLL_MS = 250
-// Rows an option takes, and the blank row between one option and the next.
-const OPTION_ROWS = 1
-const OPTION_GAP_ROWS = 1
-// Rows the drawing puts around the content of a page and of the summary, each as the drawing places it.
-const FOCUS_LINE_ROWS = 1
-const HEADER_ROWS = 2
-const HEADER_GAP_ROWS = 1
-const PLACE_ROWS = 1
-const TITLE_ROWS = 1
-// The blank row between the question title and the first option of a page.
-const TITLE_GAP_ROWS = 1
-// The blank row between the question title and its context.
-const CONTEXT_GAP_ROWS = 1
-// Columns a context and a description are assumed to wrap at. The pane's width is unknown when it opens and the engine docks it at most 45% of the terminal, so this is that share of the narrowest terminal the pane is drawn in (144 columns), less the indent of a description; asking for more rows than the text takes is harmless, since the engine caps the rows and the body scrolls.
-const WRAP_COLUMNS = 60
-const BUTTON_ROWS = 1
-// The blank row above the buttons of a page, and the one between the buttons and the shortcut line of a page and of the summary.
-const PAGE_BUTTON_GAP_ROWS = 2
-const SUMMARY_BUTTON_GAP_ROWS = 1
-const SHORTCUT_ROWS = 1
-const SUMMARY_HEADING_ROWS = 1
-// The blank rows between the heading, the answers with the warning under them, and the buttons of the summary.
-const SUMMARY_GAP_ROWS = 2
-const SEND_WARNING_ROWS = 1
-const PAGE_CHROME_ROWS = FOCUS_LINE_ROWS + HEADER_ROWS + HEADER_GAP_ROWS + PLACE_ROWS + TITLE_ROWS + TITLE_GAP_ROWS + PAGE_BUTTON_GAP_ROWS + BUTTON_ROWS + SHORTCUT_ROWS
-const SUMMARY_CHROME_ROWS = FOCUS_LINE_ROWS + HEADER_ROWS + HEADER_GAP_ROWS + SUMMARY_HEADING_ROWS + SUMMARY_GAP_ROWS + SEND_WARNING_ROWS + SUMMARY_BUTTON_GAP_ROWS + BUTTON_ROWS + SHORTCUT_ROWS
 
 // What the engine puts beside a tool's own arguments.
 const RESERVED: ReadonlySet<string> = new Set(['tool', 'tool_use_id', 'agentId', 'requestMeta'])
@@ -63,19 +38,8 @@ const DESCRIPTION = [
   'One round can be open at a time.',
 ].join(' ')
 
-/** The rows a text takes wrapped at `WRAP_COLUMNS`: each of its lines at least one, none for an empty text. */
-const wrappedRows = (text: string | undefined) => (text === undefined || text === '' ? 0 : text.split('\n').reduce((rows, line) => rows + Math.max(1, Math.ceil(line.length / WRAP_COLUMNS)), 0))
-
-/** Rows the page of a question takes: the chrome, the context with its blank row, and the options with the blank row between them and the wrapped rows of their descriptions. */
-const pageRows = (question: Question) => {
-  const context = question.context === undefined || question.context === '' ? 0 : CONTEXT_GAP_ROWS + wrappedRows(question.context)
-  const descriptions = question.options.reduce((rows: number, option: Option) => rows + wrappedRows(option.description), 0)
-
-  return question.options.length * OPTION_ROWS + (question.options.length - 1) * OPTION_GAP_ROWS + descriptions + context + PAGE_CHROME_ROWS
-}
-
 /** Rows the pane asks for: the taller of the tallest page and the summary, each with the focus line and the warning line it may carry. */
-const paneRows = (round: Round) => Math.max(...round.questions.map(pageRows), round.questions.length + SUMMARY_CHROME_ROWS)
+const paneRows = (round: Round) => Math.max(...round.questions.map(question => pageRows(question)), summaryRows(round))
 
 // Body columns the pane asks for. The engine docks the pane at most 45% of the terminal's columns, so the request needs no measure of the terminal.
 const PANE_COLUMNS = 120
