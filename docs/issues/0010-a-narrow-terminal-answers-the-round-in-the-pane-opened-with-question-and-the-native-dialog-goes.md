@@ -35,3 +35,7 @@ Where the terminal is narrower than the unasked-open floor (144 columns, 110 for
 ### Plan
 
 - S1: below the floor the round waits for `/question`, which opens the pane; the dialog path is removed | files: hooks/register.tsx, hooks/pane.tsx, hooks/dialog.tsx, tests/ask.test.tsx | after: none
+
+### Outcome
+
+- 2026-12-09, owner's live smoke on a narrow terminal (Claude Code 2.1.340): the status line named `/question`, the owner typed it, the pane opened with the context and descriptions drawn, and the answer reached the model. A4 holds.
