@@ -31,7 +31,7 @@ const pane = (requestId: string) =>
   }) as const
 
 /** What the engine beneath refuses, set by a test before the step it should fail: an open that rejects, a prompt it drops or one it rejects. */
-type Refusals = { open?: string; close?: string; submit?: { drop: string } | { reject: string } }
+type Refusals = { open?: string; close?: string; submit?: { drop: string } | { reject: string }; undrawn?: true }
 
 type Seen = {
   refuse: Refusals
@@ -40,14 +40,24 @@ type Seen = {
   toasts: string[]
   prompts: PromptSubmitInput[]
   tools: RegisteredToolSpec[]
+  /** Every open and close of a pane in the order they came, as `open <id>` and `close <id>`. */
+  panes: string[]
+  /** Closes a pane as the person does: no call of the mod, only the end of the wait on it. */
+  closeByPerson: (id: string) => void
 }
 
-/** The engine beneath the mod: it places every pane, ends a wait when its pane closes, and notes the prompts the mod submits without running a turn. */
-function standIn(on: On, surfaces: readonly RenderSurface[] = ['terminal']): Seen {
-  const seen: Seen = { refuse: {}, opens: [], closes: [], toasts: [], prompts: [], tools: [] }
-  const openIds = new Set<string>()
-  const waiting = new Map<string, () => void>()
+/** The panes the engine beneath holds open, and the calls of the mod that wait on one. */
+type Held = { ids: Set<string>; waiting: Map<string, () => void> }
 
+/** Closes a pane in the engine beneath and ends the wait on it. */
+function shut(held: Held, id: string) {
+  held.ids.delete(id)
+  held.waiting.get(id)?.()
+  held.waiting.delete(id)
+}
+
+/** The panes, the commands and the tools the mod registers, the surfaces and the toasts of the engine beneath. */
+function serveSession(on: On, seen: Seen, surfaces: readonly RenderSurface[]) {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('tool.register', (_, e) => {
     seen.tools.push(e)
@@ -61,27 +71,38 @@ function standIn(on: On, surfaces: readonly RenderSurface[] = ['terminal']): See
 
     return { value: undefined }
   })
-  on('ui.panes', () => ({ value: [...openIds].map(id => ({ id, title: 'Pane', isShown: true, isFocused: false, isPlaced: true })) }))
+  on('ui.status', () => ({ value: undefined }))
+}
+
+/** The pane the engine beneath serves: it lists, opens and closes them, and notes each call. */
+function servePanes(on: On, seen: Seen, held: Held) {
+  // While the engine leaves the pane of a round undrawn (a terminal below the width an unasked pane is drawn at), the pending pane is still drawn.
+  const isDrawn = (id: string) => seen.refuse.undrawn === undefined || id === PENDING_PANE_ID
+  on('ui.panes', () => ({ value: [...held.ids].map(id => ({ id, title: 'Pane', isShown: isDrawn(id), isFocused: false, isPlaced: isDrawn(id) })) }))
   on('ui.open', (_, e) => {
     seen.opens.push(e)
+    seen.panes.push(`open ${e.id}`)
     if (seen.refuse.open !== undefined) throw new Error(seen.refuse.open)
-    openIds.add(e.id)
+    held.ids.add(e.id)
+    if (!isDrawn(e.id)) return { value: { isPlaced: false, reason: 'unasked below the width a pane is drawn at' } }
     if (e.wait === undefined) return { value: { isPlaced: true } }
 
     return new Promise(resolve => {
-      waiting.set(e.id, () => resolve({ value: { isPlaced: true, origin: { kind: 'plugin' } } }))
+      held.waiting.set(e.id, () => resolve({ value: { isPlaced: true, origin: { kind: 'plugin' } } }))
     })
   })
   on('ui.close', (_, e) => {
     seen.closes.push(e)
+    seen.panes.push(`close ${e.id}`)
     if (seen.refuse.close !== undefined) throw new Error(seen.refuse.close)
-    openIds.delete(e.id)
-    waiting.get(e.id)?.()
-    waiting.delete(e.id)
+    shut(held, e.id)
 
     return { value: undefined }
   })
-  // Answering without `next` lets nothing enter the session, so no turn runs.
+}
+
+/** The prompts the mod submits: answering without `next` lets nothing enter the session, so no turn runs. */
+function servePrompts(on: On, seen: Seen) {
   on('prompt.submit', (_, e) => {
     seen.prompts.push(e)
     const { submit } = seen.refuse
@@ -90,6 +111,15 @@ function standIn(on: On, surfaces: readonly RenderSurface[] = ['terminal']): See
 
     return { text: e.text }
   })
+}
+
+/** The engine beneath the mod: it places every pane, ends a wait when its pane closes, and notes the prompts the mod submits without running a turn. */
+function standIn(on: On, surfaces: readonly RenderSurface[] = ['terminal']): Seen {
+  const held: Held = { ids: new Set(), waiting: new Map() }
+  const seen: Seen = { refuse: {}, opens: [], closes: [], toasts: [], prompts: [], tools: [], panes: [], closeByPerson: id => shut(held, id) }
+  serveSession(on, seen, surfaces)
+  servePanes(on, seen, held)
+  servePrompts(on, seen)
 
   return seen
 }
@@ -2148,4 +2178,222 @@ test('an element is a text field of the pane by its key alone, and a button or n
   expect(isAnswerKey('pick-0-0')).toBe(false)
   expect(isAnswerKey('dismiss-1')).toBe(false)
   expect(isAnswerKey(undefined)).toBe(false)
+})
+
+const ROUND_SENT = '{"cancelled":false,"answers":[{"id":"asked","choice":"b"}]}'
+
+/** The pending panes the engine was asked to open and to close, in the order of the calls. */
+const pendingOpens = (seen: Seen) => seen.opens.filter(open => open.id === PENDING_PANE_ID)
+const pendingCloses = (seen: Seen) => seen.closes.filter(close => close.id === PENDING_PANE_ID)
+
+/** Queues the questions, then holds an `ask` round open on its pane. */
+async function roundHeldOver($: Engine, on: On, queued: object[]) {
+  const { seen, clock } = await session(on, $)
+  if (queued.length > 0) await queue($, { questions: queued })
+  await clock.settle()
+  const answer = ask($, { questions: [question('asked', { recommended: 'b' })] })
+  await clock.settle()
+  const ui = await $.ui.mount(pane(ASK_PANE_ID))
+
+  return { seen, clock, answer, ui }
+}
+
+/** Accepts the page of the round and sends it from the summary. */
+async function sendRound(ui: Awaited<ReturnType<typeof roundHeldOver>>['ui']) {
+  await ui.press({ key: 'accept' })
+  await ui.press({ key: 'send' })
+}
+
+test('an ask round closes the pending pane that stands before its own pane opens', async ($, on) => {
+  const { seen, answer, ui } = await roundHeldOver($, on, [named('first'), named('second')])
+
+  expect(pendingCloses(seen)).toHaveLength(1)
+  expect(seen.panes.slice(0, 3)).toEqual([`open ${PENDING_PANE_ID}`, `close ${PENDING_PANE_ID}`, `open ${ASK_PANE_ID}`])
+  expect(sentText(await pending($))).toBe(JSON.stringify({ open: [named('first'), named('second')], answered: [] }))
+  await sendRound(ui)
+  await answer
+  await ui.unmount()
+})
+
+test('a queue call while an ask round is held stores the question and opens no pending pane', async ($, on) => {
+  const { seen, clock, answer, ui } = await roundHeldOver($, on, [named('first')])
+  const opened = pendingOpens(seen).length
+
+  const result = await queue($, { questions: [named('second')] }, 'toolu_q2')
+  await clock.settle()
+
+  expect(sentText(result)).toBe('{"queued":["second"]}')
+  expect(pendingOpens(seen)).toHaveLength(opened)
+  expect(sentText(await pending($))).toBe(JSON.stringify({ open: [named('first'), named('second')], answered: [] }))
+  await sendRound(ui)
+  await answer
+  await ui.unmount()
+})
+
+test('a question given back after a refused push while an ask round is held opens no pending pane', async ($, on) => {
+  const { seen, clock, answer, ui } = await roundHeldOver($, on, [named('first'), named('second')])
+  const opened = pendingOpens(seen).length
+  const list = await drawnWithKeys($, true)
+  seen.refuse.submit = { drop: 'busy' }
+
+  await pressLabelled(list, 'first-a')
+  await clock.settle()
+
+  expect(seen.toasts).toHaveLength(1)
+  expect(seen.toasts[0]).toContain('busy')
+  expect(pendingOpens(seen)).toHaveLength(opened)
+  expect(sentText(await pending($))).toBe(JSON.stringify({ open: [named('first'), named('second')], answered: [] }))
+  await list.unmount()
+  await sendRound(ui)
+  await answer
+  await ui.unmount()
+})
+
+test('the end of a sent ask round opens the pending pane once with every open question, unfocused and without waiting', async ($, on) => {
+  const { seen, clock, answer, ui } = await roundHeldOver($, on, [named('first'), named('second')])
+  const opened = pendingOpens(seen).length
+
+  await sendRound(ui)
+  const result = await answer
+  await clock.settle()
+
+  expect(sentText(result)).toBe(ROUND_SENT)
+  expect(pendingOpens(seen)).toHaveLength(opened + 1)
+  expect(pendingOpens(seen).at(-1)).toMatchObject({ id: PENDING_PANE_ID, rows: TWO_QUESTIONS_ROWS })
+  expect(pendingOpens(seen).at(-1)?.focus).toBeUndefined()
+  expect(pendingOpens(seen).at(-1)?.wait).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a question queued during an ask round is listed when its end opens the pending pane', async ($, on) => {
+  const { seen, clock, answer, ui } = await roundHeldOver($, on, [named('first')])
+  await queue($, { questions: [named('second')] }, 'toolu_q2')
+  await clock.settle()
+
+  await sendRound(ui)
+  await answer
+  await clock.settle()
+  const list = await drawnWithKeys($, false)
+
+  expect(pendingOpens(seen).at(-1)).toMatchObject({ id: PENDING_PANE_ID, rows: TWO_QUESTIONS_ROWS })
+  expect(await titlesOf(list)).toEqual(['Title first', 'Title second'])
+  await list.unmount()
+  await ui.unmount()
+})
+
+test('an ask round closed before it is sent opens the pending pane at its end', async ($, on) => {
+  const { seen, clock, answer, ui } = await roundHeldOver($, on, [named('first'), named('second')])
+  const opened = pendingOpens(seen).length
+
+  seen.closeByPerson(ASK_PANE_ID)
+  const result = await answer
+  await clock.settle()
+
+  expect(sentText(result)).toBe('{"cancelled":true,"answers":[]}')
+  expect(pendingOpens(seen)).toHaveLength(opened + 1)
+  await ui.unmount()
+})
+
+test('an ask round over an empty queue opens no pending pane at its end and closes none', async ($, on) => {
+  const { seen, clock, answer, ui } = await roundHeldOver($, on, [])
+
+  await sendRound(ui)
+  const result = await answer
+  await clock.settle()
+
+  expect(sentText(result)).toBe(ROUND_SENT)
+  expect(pendingOpens(seen)).toHaveLength(0)
+  expect(pendingCloses(seen)).toHaveLength(0)
+  await ui.unmount()
+})
+
+test('a pending pane that cannot close before an ask round tells the owner and the round still runs and returns its answers', async ($, on) => {
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('first')] })
+  await clock.settle()
+  seen.refuse.close = 'no pane to close'
+
+  const answer = ask($, { questions: [question('asked', { recommended: 'b' })] })
+  await clock.settle()
+  delete seen.refuse.close
+  const ui = await $.ui.mount(pane(ASK_PANE_ID))
+  await sendRound(ui)
+
+  expect(sentText(await answer)).toBe(ROUND_SENT)
+  expect(seen.toasts).toHaveLength(1)
+  expect(seen.toasts[0]).toContain('ui.close')
+  await ui.unmount()
+})
+
+test('a pending pane that cannot open at the end of an ask round tells the owner and leaves the round result as it was', async ($, on) => {
+  const { seen, clock, answer, ui } = await roundHeldOver($, on, [named('first')])
+  seen.refuse.open = 'no seat for the pane'
+
+  await sendRound(ui)
+  const result = await answer
+  await clock.settle()
+
+  expect(result.deny).toBeUndefined()
+  expect(sentText(result)).toBe(ROUND_SENT)
+  expect(seen.toasts).toHaveLength(1)
+  // The reason is the engine's own text for the rejected open.
+  expect(seen.toasts[0]).toContain('ui.open')
+  await ui.unmount()
+})
+
+test('an ask call refused because another round is held leaves the pending pane as it was', async ($, on) => {
+  const { seen, clock, answer, ui } = await roundHeldOver($, on, [named('first')])
+  const opened = pendingOpens(seen).length
+  const closed = pendingCloses(seen).length
+
+  const refused = await ask($, { questions: [question('other')] }, 'toolu_b')
+  await clock.settle()
+
+  expect(refused.deny).toContain('already open')
+  expect(pendingOpens(seen)).toHaveLength(opened)
+  expect(pendingCloses(seen)).toHaveLength(closed)
+  await sendRound(ui)
+  await answer
+  await ui.unmount()
+})
+
+test('an ask round ended by the turn aborting returns what it returns without a queue, and opens the pending pane once', async ($, on) => {
+  const seen = standIn(on)
+  // The engine rejects a sleep when the turn's signal aborts; the test kit has no way to abort a call, so the sleep is refused instead.
+  on('clock.sleep', () => ({ deny: 'the turn was aborted' }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await queue($, { questions: [named('first'), named('second')] })
+  const opened = pendingOpens(seen).length
+  seen.refuse.undrawn = true
+
+  const result = await ask($, { questions: [question('asked', { recommended: 'b' })] })
+
+  expect(result.deny).toBeUndefined()
+  expect(sentText(result)).toBe('{"cancelled":true,"answers":[]}')
+  expect(seen.closes.filter(close => close.id === ASK_PANE_ID)).toHaveLength(1)
+  expect(pendingOpens(seen)).toHaveLength(opened + 1)
+  expect(pendingOpens(seen).at(-1)).toMatchObject({ id: PENDING_PANE_ID, rows: TWO_QUESTIONS_ROWS })
+  expect(seen.panes.at(-1)).toBe(`open ${PENDING_PANE_ID}`)
+})
+
+test('an ask round whose release of the round fails still opens the pending pane, and the call is denied as before', async ($, on) => {
+  let isFailing = false
+  on('state.set', { plugin: PLUGIN, key: 'pending' }, (_, e, next) => {
+    if (isFailing) return { deny: 'the store is down' }
+
+    return next(e)
+  })
+  const { seen, clock, answer, ui } = await roundHeldOver($, on, [named('first'), named('second')])
+  const opened = pendingOpens(seen).length
+  isFailing = true
+
+  seen.closeByPerson(ASK_PANE_ID)
+  const result = await answer
+  await clock.settle()
+
+  expect(result.deny).toContain('the question round failed: ')
+  expect(result.deny).toContain('the store is down')
+  expect(pendingOpens(seen)).toHaveLength(opened + 1)
+  expect(pendingOpens(seen).at(-1)).toMatchObject({ id: PENDING_PANE_ID, rows: TWO_QUESTIONS_ROWS })
+  await ui.unmount()
 })

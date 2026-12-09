@@ -4,7 +4,7 @@ import { acceptedAnswers, givenAnswers, parseRound, resultText, roundSchema } fr
 import type { Round, RoundResult } from '../core/round'
 import type { PendingRound } from '../types'
 import { PANE_ID, claimRound, registerPane, takeRound, waitingRound } from './pane'
-import { pendingTool, queueTool, registerQueue, restorePane } from './queue'
+import { closePaneForRound, pendingTool, queueTool, registerQueue, restorePane } from './queue'
 import { pageRows, summaryRows } from './scrollbar'
 
 type Host = Parameters<Hook<'ui.render'>>[0]
@@ -120,7 +120,22 @@ async function waitOnPane($: Host, round: Round, signal: AbortSignal): Promise<v
 }
 
 /**
- * Collects the owner's answers in the pane, and releases the claim on every exit.
+ * Takes the round back and opens the pending pane again for the questions still queued.
+ *
+ * @param {Host} $ - The hook's engine handle.
+ * @param {string} callId - The tool call that held the round.
+ * @returns {Promise<PendingRound | undefined>} The round as it stood when it was taken.
+ */
+async function endRound($: Host, callId: string): Promise<PendingRound | undefined> {
+  try {
+    return await takeRound($, callId)
+  } finally {
+    await restorePane($)
+  }
+}
+
+/**
+ * Collects the owner's answers in the pane, closing the pending pane meanwhile, and releases the claim and reopens the pending pane on every exit.
  *
  * @param {Host} $ - The hook's engine handle.
  * @param {string} callId - The tool call that holds the round.
@@ -131,9 +146,10 @@ async function waitOnPane($: Host, round: Round, signal: AbortSignal): Promise<v
 async function collect($: Host, callId: string, round: Round, signal: AbortSignal): Promise<RoundResult> {
   let held: PendingRound | undefined
   try {
+    await closePaneForRound($)
     await waitOnPane($, round, signal)
   } finally {
-    held = await takeRound($, callId)
+    held = await endRound($, callId)
   }
 
   return resultOf(round, held)

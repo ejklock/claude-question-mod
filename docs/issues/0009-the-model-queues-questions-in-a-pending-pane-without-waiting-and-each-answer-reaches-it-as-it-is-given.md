@@ -63,6 +63,6 @@ timestamp: 2026-12-08T21:59:53Z
 - S1b (done, e9c5e4c): a Dismiss button takes a question out without an answer and pushes `dismissed: true` | files: core/queue.ts, hooks/queue.tsx, tests/queue.test.tsx | after: S1c
 - S1d (done, 86712a5): `pending` rereads the open questions and the answers given, and withdraws questions | files: core/queue.ts, hooks/queue.tsx, hooks/register.tsx, types/index.d.ts, tests/queue.test.tsx | after: S1b
 - S1e (done, bed73a5): the queue is kept with the transcript and the pane reopens on a resume | files: core/queue.ts, hooks/queue.tsx, hooks/register.tsx, tests/queue.test.tsx | after: S1d
-- S2: a question without options takes a typed answer | files: core/queue.ts, hooks/queue.tsx, types/index.d.ts, tests/queue.test.tsx | after: S1e
+- S2 (done, c180975): a question without options takes a typed answer | files: core/queue.ts, hooks/queue.tsx, types/index.d.ts, tests/queue.test.tsx | after: S1e
 - S3: an `ask` round closes the pending pane and its end reopens it | files: hooks/register.tsx, hooks/queue.tsx, tests/queue.test.tsx | after: S1a
 - S4: a status line counts the open questions and `/pending` opens the pane | files: hooks/queue.tsx, tests/queue.test.tsx | after: S1a

@@ -5,6 +5,7 @@ import { MOST_OPEN, addQuestions, answerTyped, dismiss, keptQueue, parsePending,
 import type { Answered, ParsedPending, ParsedQueue, Picked, QueuedQuestion } from '../core/queue'
 import type { PendingQueue } from '../types'
 import { ACCENT, NO_SPINE, OPTION_ROW_GAP, focusHint, optionRow, shortcutLine } from './look'
+import { waitingRound } from './pane'
 import { wrappedRows } from './scrollbar'
 
 type Host = Parameters<Hook<'ui.render'>>[0]
@@ -350,13 +351,14 @@ let focused: string | undefined
 export const isAnswerKey = (element: string | undefined): boolean => element?.startsWith(answerKey('')) === true
 
 /**
- * Opens the pending pane for the open questions. A pane that was not standing starts with its ring on nothing, so the recorded element is cleared then.
+ * Opens the pending pane for the open questions, unless an `ask` round is held: the round's end opens it again. A pane that was not standing starts with its ring on nothing, so the recorded element is cleared then.
  *
  * @param {Host} $ - The hook's engine handle.
  * @param {readonly QueuedQuestion[]} questions - The open questions the pane lists.
- * @returns {Promise<void>} Settles once the pane is open.
+ * @returns {Promise<void>} Settles once the pane is open, or at once while a round is held.
  */
 async function openPane($: Host, questions: readonly QueuedQuestion[]): Promise<void> {
+  if ((await waitingRound($)) !== undefined) return
   if (!(await $.ui.panes()).some(each => each.id === PENDING_PANE_ID)) focused = undefined
   await $.ui.open(openArgs(questions))
 }
@@ -513,6 +515,22 @@ async function runPending($: Host, input: unknown) {
 }
 
 /**
+ * Closes the pending pane when one stands, for an `ask` round that is about to open its own pane. The questions stay queued, and the round's end opens the pane again.
+ *
+ * A pane that fails to close is told to the owner, never thrown, so it cannot fail the round.
+ *
+ * @param {Host} $ - The hook's engine handle.
+ * @returns {Promise<void>} Settles once the pane is closed, or the failure is told.
+ */
+export async function closePaneForRound($: Host): Promise<void> {
+  try {
+    if ((await $.ui.panes()).some(each => each.id === PENDING_PANE_ID)) await closePane($)
+  } catch (error) {
+    await $.ui.toast(messageOf(error))
+  }
+}
+
+/**
  * Closes the pending pane when one stands, for a conversation that starts without the queue: a `/clear` ends the session with the reason `clear` and fires no `session.start`.
  *
  * A pane that fails to close is told to the owner, never thrown, so it cannot hold up the end of the session.
@@ -533,7 +551,7 @@ async function closePaneAfter($: Host, reason: string): Promise<void> {
 /**
  * Brings the pending pane in step with the stored queue: opens it, unfocused and without waiting, for open questions on a terminal when it is not there, and closes it when no question is open.
  *
- * It runs on every `session.start`, which carries no sign of a resume, so it may close a pane left standing with nothing to list; the hook on the kept queue's own write runs it too, which covers a queue that comes back after the session started. The pane outlasts a conversation that starts empty, so it can stand with nothing to list; a kept queue that comes back needs it drawn again. A pane already there draws from the stored queue and is left as it is. A failure is told to the owner, never thrown, so it cannot hold up the session.
+ * It runs on every `session.start`, which carries no sign of a resume, so it may close a pane left standing with nothing to list; the hook on the kept queue's own write runs it too, which covers a queue that comes back after the session started. The pane outlasts a conversation that starts empty, so it can stand with nothing to list; a kept queue that comes back needs it drawn again. A pane already there draws from the stored queue and is left as it is; while an `ask` round is held the pane is not opened, and the round's end runs this again. A failure is told to the owner, never thrown, so it cannot hold up the session.
  *
  * @param {Host} $ - The hook's engine handle.
  * @returns {Promise<void>} Settles once the pane is in step with the queue.
