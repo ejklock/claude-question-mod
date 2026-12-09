@@ -3,7 +3,6 @@ import type { Elements } from 'claude-code'
 import { acceptedAnswers, givenAnswers, selectedChoice } from '../core/round'
 import type { Answer, Question } from '../core/round'
 import type { PendingRound } from '../types'
-import { cutAt } from './dialog'
 
 type Terminal = Elements['terminal']
 
@@ -58,6 +57,59 @@ const NO_SPINE = ' '
 const DESCRIPTION_INDENT = SPINE.length + OPTION_ROW_GAP + MARK_CELLS
 
 const singleLine = (text: string) => text.replace(/\s+/g, ' ')
+
+/**
+ * What the engine draws in two columns: East Asian wide and fullwidth characters, emoji drawn as pictures, and the symbols below that it draws wide though their width is narrow.
+ *
+ * Those symbols and the extra ranges come from drawing every assigned character of the basic and supplementary planes through the engine, not from the Unicode width tables.
+ */
+const WIDE_CHARACTER =
+  /[\u1100-\u115F\u17A4\u17D8\u2329\u232A\u2630-\u2637\u268A-\u268F\u2E3A\u2E3B\u2E80-\uA4CF\uA960-\uA97F\uAC00-\uD7A3\uF900-\uFAFF\uFE10-\uFE19\uFE30-\uFE6F\uFF00-\uFF60\uFFE0-\uFFE6\u{16FE0}-\u{18DFF}\u{1AFF0}-\u{1B2FF}\u{1D300}-\u{1D376}\u{1F200}-\u{1F2FF}\u{1F900}-\u{1F9FF}\u{20000}-\u{3FFFD}]|[\p{Emoji_Presentation}\p{Emoji_Modifier_Base}]/u
+/**
+ * What the engine was seen to draw in no column of its own: the nonspacing marks and a few format characters.
+ *
+ * The engine takes some marks and format characters into a column (spacing marks, the keycap enclosure, some format characters beyond the basic plane), so every other one counts a column here.
+ */
+const NO_COLUMN_CHARACTER = /[\p{Mn}\u00AD\u061C\u180E\u200B-\u200F\u202A\u2060\u2066\uFEFF]/u
+/** What the engine draws in two columns when the emoji variation selector follows, though it draws it in one alone. */
+const PICTOGRAPH = /\p{Extended_Pictographic}/u
+const EMOJI_VARIATION = '\uFE0F'
+
+/**
+ * The terminal columns one character takes: no package measures them here, and counting a character wider than the engine does only cuts a row sooner.
+ *
+ * @param {readonly string[]} characters - The characters of one line.
+ * @param {number} index - The position of the character measured.
+ * @returns {number} Its columns, 0 to 2.
+ */
+function columnsAt(characters: readonly string[], index: number): number {
+  const character = characters[index] ?? ''
+  if (NO_COLUMN_CHARACTER.test(character)) return 0
+  if (WIDE_CHARACTER.test(character)) return 2
+
+  return PICTOGRAPH.test(character) && characters[index + 1] === EMOJI_VARIATION ? 2 : 1
+}
+
+/**
+ * The text cut to `room` terminal columns, an ellipsis in the last column in place of the rest.
+ *
+ * @param {string} text - One line of text.
+ * @param {number} room - The columns the text may take.
+ * @returns {string} The text itself when it fits, else its start in whole characters followed by the ellipsis.
+ */
+function cutAt(text: string, room: number): string {
+  const characters = [...text]
+  const widths = characters.map((_, index) => columnsAt(characters, index))
+  if (widths.reduce((total, width) => total + width, 0) <= room) return text
+  let used = 0
+  let kept = 0
+  while (kept < characters.length && used + (widths[kept] ?? 0) <= room - 1) {
+    used += widths[kept] ?? 0
+    kept += 1
+  }
+
+  return `${characters.slice(0, kept).join('')}\u2026`
+}
 
 const hasGiven = (pending: PendingRound, question: Question) => pending.given.some(answer => answer.id === question.id)
 

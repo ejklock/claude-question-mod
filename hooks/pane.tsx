@@ -220,6 +220,20 @@ export async function takeRound($: Host, callId: string): Promise<PendingRound |
   return taken
 }
 
+/**
+ * The round a call in this module instance is waiting on, if any.
+ *
+ * A stored round whose call is not waiting here (a hook that died, or a reload) is not waiting: nobody would receive its answer.
+ *
+ * @param {Host} $ - The hook's engine handle.
+ * @returns {Promise<PendingRound | undefined>} The stored round, or undefined when no call waits on one.
+ */
+export async function waitingRound($: Host): Promise<PendingRound | undefined> {
+  const { current } = await read($, pendingRound)
+
+  return current !== undefined && inFlight.has(current.callId) ? current : undefined
+}
+
 const FOCUS_HINT = 'Click here or press ctrl+x tab to answer'
 
 /**
