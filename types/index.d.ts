@@ -1,8 +1,8 @@
 /** One option of a stored question. */
-export type StoredOption = { id: string; label: string }
+export type StoredOption = { id: string; label: string; description?: string }
 
 /** One question of a stored round, as the model asked it. */
-export type StoredQuestion = { id: string; title: string; options: StoredOption[]; recommended?: string }
+export type StoredQuestion = { id: string; title: string; context?: string; options: StoredOption[]; recommended?: string }
 
 /** The option the owner chose or accepted for one question. */
 export type StoredAnswer = { id: string; choice: string }
@@ -24,8 +24,11 @@ export type PendingRound = {
   isSending?: true
 }
 
+/** The questions the model queued that the owner has not answered, in the order they were queued. */
+export type PendingQueue = { questions: StoredQuestion[] }
+
 declare module 'claude-code' {
   interface PluginState {
-    'question-round': { pending: Shaped<{ current?: PendingRound }> }
+    'question-round': { pending: Shaped<{ current?: PendingRound }>; queue: Shaped<PendingQueue> }
   }
 }

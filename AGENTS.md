@@ -21,7 +21,7 @@ Start at the [Constitution](docs/constitution.md); the contract is [ADR 0001](do
 ## Constraints the gate cannot check
 
 1. An image is drawn from its bytes (`{ png }`), never `{ file }`: herdr drops a picture named by file.
-2. No network, and no hook rewrites another tool's input or output or the prompt: the result of `ask` is the only channel back to the model.
+2. No network, and no hook rewrites another tool's input or output or the prompt: two channels reach the model, the result of a tool call and the answers the pending pane pushes with `$.prompt.submit` (issue 0009).
 3. The answer contract changes only additively; a breaking change needs a se-configs issue first: the `interview` skill calls this tool.
 4. Read the type declarations the installed build writes beside the mod once a session loads it before using a mods API call: the API is early access and changes between releases.
 

@@ -1,0 +1,56 @@
+---
+type: Issue
+title: The model queues questions in a pending pane without waiting, and each answer reaches it as it is given
+description: A pending pane where the model queues questions without waiting; each answer is pushed back as the owner gives it.
+status: open
+timestamp: 2026-12-08T21:59:53Z
+---
+
+## 0009. The model queues questions in a pending pane without waiting, and each answer reaches it as it is given
+
+## The model queues questions in a pending pane without waiting, and each answer reaches it as it is given
+
+`ask` holds the turn until the owner answers the round. The owner asked (2026-12-08) for a pending pane: the model queues questions that stay listed beside the chat, the turn goes on, and the owner answers them when they choose.
+
+### Scope
+
+- `queue` adds questions to the pending queue, stores them in the plugin's state and returns at once with their ids.
+- A pending pane, opened without `wait` and without focus, lists the open questions; the owner answers or dismisses any of them in any order.
+- Each answer or dismissal is pushed to the model as it is given; `pending` rereads the queue and withdraws questions.
+- `/pending` opens the pane; a status line under the prompt counts the open questions.
+- `ask` and its contract stay as they are (ADR 0001); the pending pane is a pane of its own.
+
+### Decision
+
+- 2026-12-08, owner: each answer is pushed to the model with `$.prompt.submit({ text, wait: false })`, which enters the running turn at its next step or starts a turn when the session is idle (claude-code.d.ts, `PromptSubmitArgs.wait`), plus a `pending` tool the model calls to reread the queue (after a compaction, for one). The owner's press on the plugin's element counts as the owner's act (`PromptSubmitArgs`). This amends rule 2 of `AGENTS.md` ("the result of `ask` is the only channel back to the model"); `docs/constitution.md` line 61 still holds, since nothing rewrites the prompt. Not taken: pull only (no rule changes, but the model must remember to look), and answers riding as `context` on the owner's next typed prompt (a `prompt.submit` hook, which amends the constitution).
+- 2026-12-08, owner: a queued question's options are optional: with options the owner picks one (and `recommended` preselects it, as in `ask`); without, the owner types the answer in an `Input`. Not taken: options only (no open question possible), free text only (no recommendation).
+- 2026-12-08, owner: the queue is written with `$.state.set(..., { lasts: "transcript" })`, so open questions come back when the conversation is resumed; the state is outside the model's context, so a `/compact` loses none of it. Not taken: session memory only.
+- 2026-12-08, owner: the model withdraws a question that no longer matters with `pending({ withdraw: [ids] })`; it leaves the pane. Not taken: only the owner removes questions.
+- 2026-12-08, owner: a Dismiss button removes a question without an answer and pushes `{ id, dismissed: true }`. Not taken: answering is the only way out.
+- 2026-12-08, owner: while an `ask` round is open the pending pane closes, and it reopens when the round ends; the queue keeps every question meanwhile. Not taken: both panes open at once, which rests on a placement of two panes the API does not document.
+- 2026-12-08, owner: a status line (`$.ui.status`) reads "N pending questions · /pending" while the queue holds any, and the command `/pending` (`$.command.register`, `immediate`) opens the pane. An open the person asks for is placed at any width; an open from the tool is placed only from 144 columns, 110 once the person has opened one (claude-code.d.ts, `$.ui.open`). Not taken: leaving the pane undrawn until the terminal widens.
+- 2026-12-08, owner: each answer is pushed on its own, as it is given. Not taken: a batch sent by a Send button (the owner may forget to send), answers given within 3 s joined in one message (a timer for little gain).
+- The tools are named `queue` and `pending` (`mcp__question-round__queue`, `mcp__question-round__pending`). The pushed text is framed as the plugin's message (no `asUser`) and carries one JSON answer: `{ "pending_answer": { "id": "bucket", "choice": "eu" } }`, with `text` for a typed answer and `dismissed: true` for a dismissal. Question ids are unique among the open questions; a repeated id is refused naming it. The queue holds at most 20 open questions. The pane opens at the first `queue` call, drops a question once answered, dismissed or withdrawn, and closes when the queue is empty.
+
+### Open questions
+
+- Settled 2026-12-08 by the owner's live smoke: `queue` returns at once; a pick with the session idle starts a turn with the answer; a pick while a turn runs enters that turn at its next step; the option picked is the one that comes back.
+
+### Acceptance
+
+- A1: `queue` returns at once with the ids and the turn goes on; a repeated id, a 21st open question or an invalid question returns an error naming the field. Proof: `claude plugin test .`.
+- A2: picking an option, typing an answer or pressing Dismiss pushes one framed message with the JSON answer and removes the question from the pane. Proof: `claude plugin test .`; live smoke with a turn running and with the session idle.
+- A3: `pending` returns the open questions and the answers given; `pending({ withdraw })` removes them from the pane. Proof: `claude plugin test .`.
+- A4: the queue comes back after `--resume`. Proof: live smoke.
+- A5: an `ask` round closes the pending pane and its end reopens it with the same questions. Proof: `claude plugin test .`.
+- A6: the status line counts the open questions; `/pending` opens the pane at 80 columns. Proof: `claude plugin test .`; live smoke at 80 columns.
+- A7: rule 2 of `AGENTS.md` names the pushed answers as the second channel back. Proof: `git diff AGENTS.md`.
+
+### Plan
+
+- S1a: `queue` returns at once and opens the pending pane; picking an option pushes the answer and drops the question; a push the engine drops or refuses puts the question back with a toast; rule 2 of `AGENTS.md` | files: core/round.ts, core/queue.ts, hooks/queue.tsx, hooks/register.tsx, types/index.d.ts, AGENTS.md, tests/queue.test.tsx, tests/ask.test.tsx | after: none
+- Live smoke of S1a by the owner: a pick on the unfocused pane with a turn running and with the session idle reaches the model | after: S1a
+- S1b: `pending` rereads and withdraws, Dismiss, the queue kept with the transcript | files: core/queue.ts, hooks/queue.tsx, types/index.d.ts, tests/queue.test.tsx | after: the live smoke
+- S2: a question without options takes a typed answer | files: core/queue.ts, hooks/queue.tsx, tests/queue.test.tsx | after: S1b
+- S3: an `ask` round closes the pending pane and its end reopens it | files: hooks/register.tsx, hooks/queue.tsx, tests/queue.test.tsx | after: S1a
+- S4: a status line counts the open questions and `/pending` opens the pane | files: hooks/queue.tsx, tests/queue.test.tsx | after: S1a

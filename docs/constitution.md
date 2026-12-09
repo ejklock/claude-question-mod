@@ -67,3 +67,7 @@ Question ids are unique within a round, option ids within a question, and `recom
 ## Amendment Log
 
 Amendments are appended here as `## Amendment N — YYYY-MM-DD: summary`; the sections above are not edited once ratified.
+
+## Amendment 1 — 2026-12-09: an option carries a description and may carry an image
+
+The owner chose (issues 0002 and 0004, ADR 0001): an `Option` is `{ id; label; description; image }`, where `description` is plain text holding what the owner gets, by example, and its cost, replacing `example` and `consequence`; and the scope's "an image per question" becomes an image per question or per option, the page drawing only the image of the option under the cursor. The pending pane (`queue`, issue 0009) shares the question schema and draws the same fields.

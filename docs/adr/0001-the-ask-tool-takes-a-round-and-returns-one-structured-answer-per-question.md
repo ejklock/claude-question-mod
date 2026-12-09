@@ -17,12 +17,13 @@ The `interview` skill in se-configs asks the owner rounds of decisions. The buil
 
 We will expose one tool, `ask` in the plugin `question-round` (`mcp__question-round__ask` on Claude Code), whose input is a round and whose result is JSON with one answer per question.
 
-- Input: `{ title?, questions: [{ id, title, context?, options: [{ id, label, example?, consequence? }] (2 to 6), recommended?, image? | diagram? }] }`, any number of questions. `context` is Markdown; `image` is an absolute path to a PNG; `diagram` is Mermaid source. Question ids are unique, option ids unique per question, and `recommended` names an option id. An invalid round returns an error naming the field, such as `questions[0].options`.
+- Input: `{ title?, questions: [{ id, title, context?, options: [{ id, label, description?, image? }] (2 to 6), recommended?, image? | diagram? }] }`, any number of questions. `context` is Markdown; an option's `description` is plain text holding what the owner gets, by example, and its cost; `image` is an absolute path to a PNG, on a question or on an option; `diagram` is Mermaid source. Question ids are unique, option ids unique per question, and `recommended` names an option id. An invalid round returns an error naming the field, such as `questions[0].options`.
 - Result: `{ cancelled, answers: [{ id, choice } | { id, other } | { id, skipped: true }] }`, each answer optionally with `note`. Closing the pane without sending returns `cancelled: true` with the answers given so far.
 - Where the pane cannot be shown (a surface other than the terminal, no surface attached), the tool returns an error saying the pane is unavailable, so the model falls back to prose.
 - The contract changes only additively (a new optional field); a breaking change needs a se-configs issue first.
+- 2026-12-09, owner: one free-text `description` per option replaces the `example` and `consequence` this record first named; neither was ever implemented, and no caller in se-configs names them as fields (`rg` over se-configs), so the change breaks nobody. An option may carry its own `image` (issue 0004).
 
-Rejected: plain text lines (`Q3: a – note`), which the model has to parse and which break on edge cases; multi-select in v1, which adds a UI mode and can arrive later as an optional `choices` field without breaking the contract; a cap of twelve questions, which contradicts issue 0261's "a round of any size"; decorating the built-in dialog, which keeps the four-question cap and allows twelve rows on the terminal.
+Rejected: plain text lines (`Q3: a – note`), which the model has to parse and which break on edge cases; multi-select in v1, which adds a UI mode and can arrive later as an optional `choices` field without breaking the contract; a cap of twelve questions, which contradicts issue 0261's "a round of any size"; decorating the built-in dialog, which keeps the four-question cap and allows twelve rows on the terminal; separate `example` and `consequence` fields per option (2026-12-09, owner chose one `description`).
 
 ## Consequences
 

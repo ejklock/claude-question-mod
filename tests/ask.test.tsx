@@ -1,11 +1,12 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { ClientKeyEvent, On, PaneCloseInput, PaneOpenArgs, RegisteredToolSpec, RenderSurface, UiOpenResult } from 'claude-code'
+import type { ClientKeyEvent, CommandSpec, On, PaneCloseInput, PaneOpenArgs, RegisteredToolSpec, RenderSurface, UiOpenResult } from 'claude-code'
 
 import { acceptedAnswers, givenAnswers, roundSchema } from '../core/round'
 import type { Round } from '../core/round'
 import { choose, keyAction, paneKeyAction, startPending, step } from '../hooks/pane'
 import type { PaneAction } from '../hooks/pane'
+import { thumbPlacement } from '../hooks/scrollbar'
 import type { PendingRound } from '../types'
 
 const PLUGIN = 'question-round'
@@ -30,15 +31,7 @@ const PANE = {
 
 type Seat = 'drawn' | 'narrow'
 
-const MOST_ASKS = 20
-
 const NARROW = { isPlaced: false, reason: 'unasked below 144 columns (62 now)' } as const
-
-/** What the engine's question dialog was asked: the question, its chip and the option labels. */
-type Asked = { question: string; header: string; labels: string[] }
-
-/** What the person does in the dialog: the label or text they give, or undefined when they dismiss it. */
-type Reply = (asked: Asked, index: number) => string | undefined | Promise<string | undefined>
 
 type Seen = {
   opens: PaneOpenArgs[]
@@ -46,39 +39,25 @@ type Seen = {
   toasts: string[]
   statuses: Array<string | undefined>
   tools: RegisteredToolSpec[]
-  commands: string[]
-  asks: Asked[]
+  commands: CommandSpec[]
+  dialogs: string[]
 }
 
-/** The engine beneath the mod: it places or leaves undrawn a pane, ends a wait when the pane closes, and answers the question dialog as the person would. */
+/** The engine beneath the mod: it places a pane the person asked for, or one at 144 columns and wider, leaves any other open undrawn, and ends a wait when the pane closes. */
 type Beneath = Seen & {
   endBy: (kind: 'person' | 'unload') => void
   vanish: () => void
-  reply: (reply: Reply) => void
-}
-
-/** Answers the engine's question dialog as the person would, noting each ask in `asks`. */
-function answerDialog(on: On, asks: Asked[], replyOf: () => Reply): void {
-  on('tool.call', { tool: 'AskUserQuestion' }, async (_, e) => {
-    const [question] = e.questions
-    if (question === undefined) return { deny: 'no question asked' }
-    const asked = { question: question.question, header: question.header, labels: question.options.map(option => option.label) }
-    asks.push(asked)
-    // A person gives up on a dialog that keeps coming back; so does this one, and a loop that never ends fails by assertion.
-    if (asks.length > MOST_ASKS) return { deny: 'the person gave up on the dialog' }
-    const given = await replyOf()(asked, asks.length - 1)
-    if (given === undefined) return { deny: 'the person dismissed the dialog' }
-
-    return { result: { questions: e.questions, answers: { [asked.question]: given } } }
-  })
+  /** Runs `run` as the person's own command: a pane opened while it runs is one they asked for. */
+  asked: <T>(run: () => Promise<T>) => Promise<T>
 }
 
 function standIn(on: On, seat: Seat, refusal?: string, surfaces: readonly RenderSurface[] = ['terminal']): Beneath {
-  const seen: Seen = { opens: [], closes: [], toasts: [], statuses: [], tools: [], commands: [], asks: [] }
-  let isPlaced = seat === 'drawn'
+  const seen: Seen = { opens: [], closes: [], toasts: [], statuses: [], tools: [], commands: [], dialogs: [] }
+  const isBelowFloor = seat === 'narrow'
+  let isPlaced = !isBelowFloor
   let isOpen = false
+  let isAsked = false
   let end: ((result: UiOpenResult) => void) | undefined
-  let replyWith: Reply = () => undefined
 
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('tool.register', (_, e) => {
@@ -87,11 +66,15 @@ function standIn(on: On, seat: Seat, refusal?: string, surfaces: readonly Render
     return { value: { tool: `mcp__${PLUGIN}__${e.name}` } }
   })
   on('command.register', (_, e) => {
-    seen.commands.push(e.name)
+    seen.commands.push(e)
 
     return { value: { command: e.name } }
   })
   on('session.surfaces', () => ({ value: surfaces }))
+  // The window moves where the move asks.
+  on('ui.scroll', () => ({}))
+  // What the engine prints for a command no hook serves.
+  on('command.run', () => ({ text: 'no hook served the command' }))
   on('ui.toast', (_, e) => {
     seen.toasts.push(e.text)
 
@@ -109,12 +92,9 @@ function standIn(on: On, seat: Seat, refusal?: string, surfaces: readonly Render
     seen.opens.push(e)
     if (refusal !== undefined) return { deny: refusal }
     isOpen = true
-    if (seat === 'narrow') return { value: NARROW }
-    if (e.wait === undefined) {
-      isPlaced = true
-
-      return { value: { isPlaced: true } }
-    }
+    if (isBelowFloor && isAsked) isPlaced = true
+    if (!isPlaced) return { value: NARROW }
+    if (e.wait === undefined) return { value: { isPlaced: true } }
 
     return new Promise(resolve => {
       end = result => resolve({ value: result })
@@ -123,17 +103,24 @@ function standIn(on: On, seat: Seat, refusal?: string, surfaces: readonly Render
   on('ui.close', (_, e) => {
     seen.closes.push(e)
     isOpen = false
+    isPlaced = !isBelowFloor
     end?.({ isPlaced: true, origin: e.origin, ...(e.value === undefined ? {} : { value: e.value }) })
     end = undefined
 
     return { value: undefined }
   })
-  answerDialog(on, seen.asks, () => replyWith)
+  // The engine's question dialog is refused: a round is answered in the pane only, and a test sees the attempt.
+  on('tool.call', { tool: 'AskUserQuestion' }, (_, e) => {
+    seen.dialogs.push(e.questions[0]?.question ?? '')
+
+    return { deny: 'the dialog is not used' }
+  })
 
   return {
     ...seen,
     endBy: kind => {
       isOpen = false
+      isPlaced = !isBelowFloor
       end?.({ isPlaced: true, origin: { kind } })
       end = undefined
     },
@@ -141,8 +128,13 @@ function standIn(on: On, seat: Seat, refusal?: string, surfaces: readonly Render
     vanish: () => {
       isOpen = false
     },
-    reply: reply => {
-      replyWith = reply
+    asked: async run => {
+      isAsked = true
+      try {
+        return await run()
+      } finally {
+        isAsked = false
+      }
     },
   }
 }
@@ -504,16 +496,14 @@ test('the tool is registered with the core schema and a description that states 
   const { beneath } = await session(on, $, 'drawn')
   const tool = beneath.tools.find(spec => spec.name === 'ask')
 
-  expect(beneath.tools).toHaveLength(1)
+  expect(beneath.tools.filter(spec => spec.name === 'ask')).toHaveLength(1)
   expect(tool?.isDeferred).toBe(false)
   expect(tool?.inputSchema).toEqual(roundSchema)
   const description = tool?.description ?? ''
   expect(description.length).toBeLessThanOrEqual(1500)
   for (const word of ['id', '2 to 6', 'recommended', 'cancelled', 'answers', 'choice']) expect(description).toContain(word)
-  expect(description).not.toContain('/question')
-  expect(description).toContain('question by question')
-  expect(description).toContain('offers to accept every recommendation')
-  expect(beneath.commands).toEqual([])
+  expect(description).toContain('/question')
+  expect(description).not.toMatch(/dialog/i)
 })
 
 test('the arrow keys and Enter stand for the page actions and no other key does', () => {
@@ -879,225 +869,6 @@ test('with the terminal and another surface attached the round opens as before',
   await ui.unmount()
 })
 
-const SIX_OPTIONS: Round = {
-  title: 'Release plan',
-  questions: [{ id: 'q1', title: 'Which channel?', options: ['a', 'b', 'c', 'd', 'e', 'f'].map(id => ({ id, label: `Channel ${id.toUpperCase()}` })), recommended: 'd' }],
-}
-
-const THREE_QUESTIONS: Round = {
-  questions: [...ROUND.questions, { id: 'q3', title: 'Which notes?', options: [{ id: 'a', label: 'Short' }, { id: 'b', label: 'Long' }] }],
-}
-
-/** What this mod draws above the dialog the engine opens for `asked`, as the terminal shows it. */
-async function drawnAbove($: Engine, asked: Asked) {
-  const options = asked.labels.map(label => ({ label, description: '' }))
-  const ui = await $.ui.mount({
-    plugin: PLUGIN,
-    surface: 'terminal',
-    component: 'AskUserQuestion',
-    props: { tool: 'AskUserQuestion', questions: [{ question: asked.question, header: asked.header, options, multiSelect: false }] },
-  })
-  const rows = (await ui.findAll({ type: 'Text' })).map(text => text.text)
-  await ui.unmount()
-
-  return rows
-}
-
-const REVIEW = 'Review one by one'
-
-const OFFER_HEADER = 'Recommended'
-
-/** Answers each offer by reviewing, then the dialogs that follow as `reply` does, counting them from the first one after the offer. */
-const reviewing = (reply: Reply): Reply => {
-  let since = -1
-
-  return asked => {
-    if (asked.header === OFFER_HEADER) {
-      since = -1
-
-      return REVIEW
-    }
-    since += 1
-
-    return reply(asked, since)
-  }
-}
-
-test('a narrow terminal asks the native dialog once per question in order and returns the recommended options', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  beneath.reply(reviewing(asked => asked.labels[0]))
-
-  const result = await ask($, ROUND)
-  await clock.settle()
-
-  expect(result.deny).toBeUndefined()
-  expect(sentText(result)).toBe(SENT_RECOMMENDED)
-  expect(beneath.asks.slice(1).map(asked => asked.question)).toEqual(['Which branch?', 'Which tag?'])
-  expect(beneath.opens).toHaveLength(1)
-  expect(beneath.closes).toHaveLength(1)
-  expect(beneath.closes[0]).toMatchObject({ id: PANE_ID })
-  expect(beneath.toasts).toEqual([])
-  expect(beneath.statuses).toEqual([])
-})
-
-test('the tool answers with the JSON text as its result, the only shape the engine accepts for a plugin tool', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  beneath.reply(asked => asked.labels[0])
-
-  const result = await ask($, ROUND)
-  await clock.settle()
-
-  expect('result' in result ? result.result : undefined).toBe(SENT_RECOMMENDED)
-  expect(sentText(result)).toBe(SENT_RECOMMENDED)
-})
-
-test('choosing the other option in the dialog returns that option', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  beneath.reply(reviewing((asked, index) => (index === 0 ? 'a) Main' : asked.labels[0])))
-
-  const result = await ask($, ROUND)
-  await clock.settle()
-
-  expect(sentText(result)).toBe('{"cancelled":false,"answers":[{"id":"q1","choice":"a"},{"id":"q2","choice":"a"}]}')
-})
-
-test('dismissing the dialog on a later question returns a cancelled round with the answers given before it', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  beneath.reply(reviewing((asked, index) => (index === 0 ? asked.labels[0] : undefined)))
-
-  const result = await ask($, ROUND)
-  await clock.settle()
-
-  expect(result.deny).toBeUndefined()
-  expect(sentText(result)).toBe('{"cancelled":true,"answers":[{"id":"q1","choice":"b"}]}')
-  expect(beneath.asks).toHaveLength(3)
-})
-
-test('dismissing the first question after reviewing returns a cancelled round with no answers', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  beneath.reply(reviewing(() => undefined))
-
-  const result = await ask($, ROUND)
-  await clock.settle()
-
-  expect(sentText(result)).toBe('{"cancelled":true,"answers":[]}')
-  expect(beneath.asks).toHaveLength(2)
-})
-
-test('a question with no recommendation lists its options in order with none marked', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  beneath.reply(asked => asked.labels[1])
-
-  const result = await ask($, OPEN_ROUND)
-  await clock.settle()
-
-  expect(beneath.asks[1]?.labels).toEqual(['a) Latest', 'b) Next'])
-  expect(sentText(result)).toBe('{"cancelled":false,"answers":[{"id":"q1","choice":"a"},{"id":"q2","choice":"b"}]}')
-})
-
-test('each dialog names its place in the chip, shows the title as the question and the recommended option first with a star', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  beneath.reply(asked => asked.labels[0])
-
-  await ask($, THREE_QUESTIONS)
-  await clock.settle()
-
-  expect(beneath.asks.map(asked => asked.header)).toEqual(['1 of 3', '2 of 3', '3 of 3'])
-  expect(beneath.asks.map(asked => asked.question)).toEqual(['Which branch?', 'Which tag?', 'Which notes?'])
-  expect(beneath.asks[0]?.labels).toEqual(['b) Release ★', 'a) Main'])
-  expect(beneath.asks[1]?.labels).toEqual(['a) Latest ★', 'b) Next', 'c) Beta'])
-  expect(beneath.asks[2]?.labels).toEqual(['a) Short', 'b) Long'])
-})
-
-test('with six options the dialog holds the recommended and the next three, and the rows above list all six', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  const seenAbove: string[][] = []
-  beneath.reply(async asked => {
-    seenAbove.push(await drawnAbove($, asked))
-
-    return asked.labels[0]
-  })
-
-  const result = await ask($, SIX_OPTIONS)
-  await clock.settle()
-
-  expect(beneath.asks[0]?.labels).toEqual(['d) Channel D ★', 'a) Channel A', 'b) Channel B', 'c) Channel C'])
-  const rows = seenAbove[0] ?? []
-  expect(rows.length).toBeLessThanOrEqual(12)
-  for (const id of ['a', 'b', 'c', 'd', 'e', 'f']) expect(rows.some(row => row.startsWith(`${id}) Channel ${id.toUpperCase()}`)), id).toBe(true)
-  expect(sentText(result)).toBe('{"cancelled":false,"answers":[{"id":"q1","choice":"d"}]}')
-})
-
-test('with five options and no recommendation the dialog holds the first four in order', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  beneath.reply(asked => asked.labels[0])
-  const five: Round = { questions: [{ id: 'q1', title: 'Pick', options: ['a', 'b', 'c', 'd', 'e'].map(id => ({ id, label: id.toUpperCase() })) }] }
-
-  await ask($, five)
-  await clock.settle()
-
-  expect(beneath.asks[0]?.labels).toEqual(['a) A', 'b) B', 'c) C', 'd) D'])
-})
-
-test('an option beyond the dialog four is answered by typing its id or its exact label under Other', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  const typed = ['e', 'Channel F']
-  beneath.reply((_, index) => typed[index])
-  const twice: Round = {
-    questions: [
-      { id: 'q1', title: 'Which channel?', options: SIX_OPTIONS.questions[0]?.options ?? [], recommended: 'd' },
-      { id: 'q2', title: 'And another?', options: SIX_OPTIONS.questions[0]?.options ?? [] },
-    ],
-  }
-
-  const result = await ask($, twice)
-  await clock.settle()
-
-  expect(sentText(result)).toBe('{"cancelled":false,"answers":[{"id":"q1","choice":"e"},{"id":"q2","choice":"f"}]}')
-})
-
-test('text that names no option asks the same question again with a line above saying so', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  const seenAbove: string[][] = []
-  const replies = ['whatever', undefined]
-  beneath.reply(async (asked, index) => {
-    seenAbove.push(await drawnAbove($, asked))
-
-    return index === 0 ? replies[0] : asked.labels[0]
-  })
-
-  const result = await ask($, aloneRound(['a', 'b'], 'b'))
-  await clock.settle()
-
-  expect(beneath.asks).toHaveLength(2)
-  expect(beneath.asks[1]).toEqual(beneath.asks[0])
-  expect(seenAbove[0]?.join('\n')).not.toMatch(/no option/i)
-  expect(seenAbove[1]?.join('\n')).toMatch(/^Type the id of one option: "whatever" named no option, or more than one$/)
-  expect(sentText(result)).toBe('{"cancelled":false,"answers":[{"id":"q1","choice":"b"}]}')
-})
-
-test('the rows above the dialog are drawn only while this round is asking and only for its dialog', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  const other: Asked = { question: 'Another question?', header: 'Other', labels: ['Yes', 'No'] }
-  const during: Record<string, string[]> = {}
-  beneath.reply(async asked => {
-    during.own = await drawnAbove($, asked)
-    during.other = await drawnAbove($, other)
-
-    return asked.labels[0]
-  })
-  const before = await drawnAbove($, { question: 'Which channel?', header: '1 of 1', labels: ['d) Channel D ★'] })
-
-  await ask($, SIX_OPTIONS)
-  await clock.settle()
-  const after = await drawnAbove($, { question: 'Which channel?', header: '1 of 1', labels: ['d) Channel D ★'] })
-
-  expect(before).toEqual([])
-  expect(during.own?.length).toBeGreaterThan(1)
-  expect(during.other).toEqual([])
-  expect(after).toEqual([])
-})
-
 test('a hook that fails is reported with its own words and not as unavailable, and leaves no round open', async ($, on) => {
   const { clock } = await session(on, $, 'drawn', 'boom')
 
@@ -1111,310 +882,67 @@ test('a hook that fails is reported with its own words and not as unavailable, a
   expect(again.deny).not.toMatch(/already open/)
 })
 
-test('the question command is not registered', async ($, on) => {
-  const { beneath } = await session(on, $, 'drawn')
+const QUESTION_COMMAND = 'question'
+const NO_ROUND_WAITING = 'no question round is waiting'
+const POLL_MS = 250
 
-  expect(beneath.commands).toEqual([])
-})
+/** Types `/question` as the person does: the command runs through the hooks, and a pane it opens is one they asked for. */
+const typeQuestion = ($: Engine, beneath: Beneath) => beneath.asked(() => $.command.run({ command: QUESTION_COMMAND, args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 62 } }))
 
-/** A round of one question per reply, each with the same two options, so a reply is the only thing that differs. */
-const twoOptionsAsked = (count: number): Round => ({
-  questions: Array.from({ length: count }, (_, index) => ({
-    id: `q${index + 1}`,
-    title: `Question ${index + 1}?`,
-    options: [{ id: 'a', label: 'Main' }, { id: 'b', label: 'Release' }],
-    recommended: 'b',
-  })),
-})
+/** Whether the promise has settled, read without waiting on it. */
+function watch(call: Promise<unknown>) {
+  const state = { isEnded: false }
+  call.then(
+    () => {
+      state.isEnded = true
+    },
+    () => {
+      state.isEnded = true
+    },
+  )
 
-const choicesOf = (result: Awaited<ReturnType<typeof ask>>) => (JSON.parse(sentText(result)) as { answers: Array<{ choice: string }> }).answers.map(answer => answer.choice)
+  return state
+}
 
-test('a typed reply answers the option its shown label, its id or its exact label names, with spaces around it ignored', async ($, on) => {
+test('below the floor the pane stays open undrawn, a status line names the command, no dialog is asked, and the call still waits a minute on', async ($, on) => {
   const { beneath, clock } = await session(on, $, 'narrow')
-  const typed = ['a) Main', 'a', 'Main', ' a ', ' Main  ']
-  beneath.reply(reviewing((_, index) => typed[index]))
+  const answer = ask($, ROUND)
+  const call = watch(answer)
 
-  const result = await ask($, twoOptionsAsked(typed.length))
   await clock.settle()
+  await clock.advance(60_000)
 
-  expect(choicesOf(result)).toEqual(['a', 'a', 'a', 'a', 'a'])
-  expect(beneath.asks).toHaveLength(typed.length + 1)
-})
-
-test('a reply that is one option id and another option label is asked again until it names one option', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  const above: string[][] = []
-  const typed = ['2', '1']
-  beneath.reply(async (asked, index) => {
-    above.push(await drawnAbove($, asked))
-
-    return typed[index]
-  })
-  const crossed: Round = { questions: [{ id: 'q1', title: 'How many?', options: [{ id: '1', label: '2' }, { id: '2', label: '4' }] }] }
-
-  const result = await ask($, crossed)
-  await clock.settle()
-
-  expect(beneath.asks).toHaveLength(2)
-  expect(above[1]?.join('\n')).toMatch(/type the id/i)
-  expect(choicesOf(result)).toEqual(['1'])
-})
-
-test('a reply that is the label of two options is asked again, and a shown label is never ambiguous', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  const same: Round = { questions: [{ id: 'q1', title: 'Which one?', options: [{ id: 'a', label: 'Yes' }, { id: 'b', label: 'Yes' }], recommended: 'a' }] }
-  beneath.reply((_, index) => ['Yes', 'b'][index])
-
-  const typed = await ask($, same)
-  await clock.settle()
-
-  expect(beneath.asks).toHaveLength(2)
-  expect(choicesOf(typed)).toEqual(['b'])
-
-  const picked = beneath.asks.length
-  beneath.reply(asked => asked.labels[0])
-  const shownLabel = await ask($, same, 'toolu_2')
-  await clock.settle()
-
-  expect(beneath.asks).toHaveLength(picked + 1)
-  expect(beneath.asks[picked]?.labels).toEqual(['a) Yes ★', 'b) Yes'])
-  expect(choicesOf(shownLabel)).toEqual(['a'])
-})
-
-test('three replies that name no option end the round in an error naming the question and the answers given', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  beneath.reply(reviewing((asked, index) => (index === 0 ? asked.labels[0] : 'nope')))
-
-  const result = await ask($, ROUND)
-  await clock.settle()
-
-  expect(result.deny).toContain('q2')
-  expect(result.deny).toContain('{"id":"q1","choice":"b"}')
-  expect(result.deny).not.toMatch(/cancelled/)
-  expect(result.deny).not.toMatch(/unavailable/)
-  expect(beneath.asks.filter(asked => asked.question === 'Which tag?')).toHaveLength(3)
-})
-
-test('two replies that name no option followed by a valid one answer the question', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  beneath.reply(reviewing((asked, index) => (index === 0 ? asked.labels[0] : ['nope', 'still not', 'c'][index - 1])))
-
-  const result = await ask($, ROUND)
-  await clock.settle()
-
-  expect(result.deny).toBeUndefined()
-  expect(sentText(result)).toBe('{"cancelled":false,"answers":[{"id":"q1","choice":"b"},{"id":"q2","choice":"c"}]}')
-})
-
-test('a round run in the dialog leaves nothing open, whether it was answered, dismissed or ended in an error', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  beneath.reply(reviewing(asked => asked.labels[0]))
-  expect(sentText(await ask($, ROUND, 'toolu_1'))).toBe(SENT_RECOMMENDED)
-  await clock.settle()
-
-  beneath.reply(reviewing(() => undefined))
-  expect(sentText(await ask($, ROUND, 'toolu_2'))).toBe('{"cancelled":true,"answers":[]}')
-  await clock.settle()
-
-  beneath.reply(reviewing(() => 'nope'))
-  expect((await ask($, ROUND, 'toolu_3')).deny).toContain('q1')
-  await clock.settle()
-
-  beneath.reply(reviewing(asked => asked.labels[0]))
-  const last = await ask($, ROUND, 'toolu_4')
-  expect(last.deny).toBeUndefined()
-  expect(sentText(last)).toBe(SENT_RECOMMENDED)
-})
-
-test('the rows above the dialog hold one line each when the title or a label has line breaks', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  const above: string[][] = []
-  beneath.reply(async asked => {
-    above.push(await drawnAbove($, asked))
-
-    return asked.labels[0]
-  })
-  const broken: Round = {
-    title: 'Release\n\nplan',
-    questions: [{ id: 'q1', title: 'Which channel?', options: ['a', 'b', 'c', 'd', 'e', 'f'].map(id => ({ id, label: `Channel\n${id.toUpperCase()}` })), recommended: 'd' }],
-  }
-
-  await ask($, broken)
-  await clock.settle()
-
-  const rows = above[0] ?? []
-  expect(rows.length).toBeLessThanOrEqual(12)
-  expect(rows.some(row => row.includes('\n'))).toBe(false)
-  expect(rows).toContain('Release plan')
-  expect(rows).toContain('a) Channel A')
-})
-
-const OFFER = { question: 'Accept all 2 recommended answers?', header: OFFER_HEADER, labels: ['Accept all 2 ★', REVIEW] }
-
-test('a round of two questions that all carry a recommendation first offers to accept them, and accepting asks nothing more', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  beneath.reply(asked => asked.labels[0])
-
-  const result = await ask($, ROUND)
-  await clock.settle()
-
-  expect(beneath.asks).toEqual([OFFER])
-  expect(sentText(result)).toBe(SENT_RECOMMENDED)
   expect(beneath.opens).toHaveLength(1)
+  expect(beneath.opens[0]?.wait).toBeUndefined()
+  expect(beneath.closes).toEqual([])
+  expect(beneath.dialogs).toEqual([])
+  expect(beneath.statuses.at(-1)).toContain(`/${QUESTION_COMMAND}`)
+  expect(call.isEnded).toBe(false)
+  await typeQuestion($, beneath)
+  await clock.advance(POLL_MS)
+  beneath.endBy('person')
+  expect(sentText(await answer)).toBe('{"cancelled":true,"answers":[]}')
 })
 
-test('reviewing the offer asks each question in turn and returns what was chosen', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  beneath.reply(reviewing((asked, index) => (index === 0 ? 'a) Main' : asked.labels[0])))
+test('a wait that ends below the floor returns a cancelled round with no answers, clears the status line and closes the pane', async ($, on) => {
+  const beneath = standIn(on, 'narrow')
+  reachStore(on)
+  // The engine rejects a sleep when the turn's signal aborts; the test kit has no way to abort a call, so the sleep is refused instead.
+  on('clock.sleep', () => ({ deny: 'the turn was aborted' }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 
   const result = await ask($, ROUND)
-  await clock.settle()
-
-  expect(beneath.asks.map(asked => asked.question)).toEqual([OFFER.question, 'Which branch?', 'Which tag?'])
-  expect(beneath.asks.map(asked => asked.header)).toEqual(['Recommended', '1 of 2', '2 of 2'])
-  expect(sentText(result)).toBe('{"cancelled":false,"answers":[{"id":"q1","choice":"a"},{"id":"q2","choice":"a"}]}')
-})
-
-test('dismissing the offer returns a cancelled round with no answers and asks nothing more', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-
-  const result = await ask($, ROUND)
-  await clock.settle()
 
   expect(sentText(result)).toBe('{"cancelled":true,"answers":[]}')
-  expect(beneath.asks).toEqual([OFFER])
-  expect(beneath.opens).toHaveLength(1)
+  expect(beneath.statuses.at(-1)).toBeUndefined()
+  expect(beneath.statuses.some(status => status !== undefined)).toBe(true)
+  expect(beneath.closes).toHaveLength(1)
+  expect(beneath.closes[0]).toMatchObject({ id: PANE_ID })
+  expect(beneath.dialogs).toEqual([])
+  expect((await ask($, ROUND, 'toolu_2')).deny).toBeUndefined()
 })
 
-test('a typed reply that is one offer label, with or without spaces around it, answers the offer', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  beneath.reply(() => '  Accept all 2 ★ ')
-  const accepted = await ask($, ROUND, 'toolu_1')
-  await clock.settle()
-
-  expect(sentText(accepted)).toBe(SENT_RECOMMENDED)
-  expect(beneath.asks).toHaveLength(1)
-
-  beneath.reply(reviewing(asked => asked.labels[1] ?? asked.labels[0]))
-  const reviewed = await ask($, ROUND, 'toolu_2')
-  await clock.settle()
-  expect(sentText(reviewed)).toBe('{"cancelled":false,"answers":[{"id":"q1","choice":"a"},{"id":"q2","choice":"b"}]}')
-
-  const beforeTyped = beneath.asks.length
-  beneath.reply(asked => (asked.header === OFFER_HEADER ? ` ${REVIEW}  ` : 'b'))
-  const typedReview = await ask($, ROUND, 'toolu_3')
-  await clock.settle()
-
-  expect(beneath.asks.length - beforeTyped).toBe(3)
-  expect(choicesOf(typedReview)).toEqual(['b', 'b'])
-})
-
-test('three replies that are neither offer label end the round in an error naming the offer, never as cancelled', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  const above: string[][] = []
-  beneath.reply(async asked => {
-    above.push(await drawnAbove($, asked))
-
-    return 'yes'
-  })
-
-  const result = await ask($, ROUND)
-  await clock.settle()
-
-  expect(result.deny).toMatch(/offer/i)
-  expect(result.deny).not.toMatch(/cancelled/)
-  expect(result.deny).not.toMatch(/unavailable/)
-  expect(beneath.asks).toEqual([OFFER, OFFER, OFFER])
-  expect(above[0]?.join('\n')).not.toMatch(/named no/i)
-  expect(above[1]?.at(-1)).toBe('Pick one of the two labels: "yes" named neither choice')
-})
-
-test('two replies that are neither offer label followed by one that is answer the offer', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  beneath.reply((_, index) => ['yes', 'Accept', 'Accept all 2 ★'][index])
-
-  const result = await ask($, ROUND)
-  await clock.settle()
-
-  expect(beneath.asks).toHaveLength(3)
-  expect(sentText(result)).toBe(SENT_RECOMMENDED)
-})
-
-/** A round of `count` questions, each with a recommendation. */
-const recommendedRound = (count: number, title?: string): Round => ({ ...(title === undefined ? {} : { title }), ...twoOptionsAsked(count) })
-
-test('a round of ten questions that all carry a recommendation is offered with one row each and a notice, in at most twelve rows', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  const above: string[][] = []
-  beneath.reply(async (asked, index) => {
-    above.push(await drawnAbove($, asked))
-
-    return index === 0 ? 'maybe' : asked.labels[0]
-  })
-
-  const result = await ask($, recommendedRound(10, 'Release plan'))
-  await clock.settle()
-
-  expect(beneath.asks.map(asked => asked.question)).toEqual(['Accept all 10 recommended answers?', 'Accept all 10 recommended answers?'])
-  expect(beneath.asks[0]?.labels).toEqual(['Accept all 10 ★', REVIEW])
-  const rows = above[1] ?? []
-  expect(rows).toHaveLength(12)
-  expect(rows[0]).toBe('Release plan')
-  expect(rows.slice(1, 11)).toEqual(Array.from({ length: 10 }, (_, index) => `${index + 1}. Question ${index + 1}? → Release`))
-  expect(rows[11]).toBe('Pick one of the two labels: "maybe" na…')
-  expect(choicesOf(result)).toEqual(Array(10).fill('b'))
-})
-
-test('a round of eleven questions, of one question, or of two where one has no recommendation asks no offer', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  beneath.reply(asked => asked.labels[0])
-
-  await ask($, recommendedRound(11), 'toolu_1')
-  await clock.settle()
-  expect(beneath.asks).toHaveLength(11)
-  expect(beneath.asks[0]?.question).toBe('Question 1?')
-
-  const before = beneath.asks.length
-  await ask($, aloneRound(['a', 'b'], 'b'), 'toolu_2')
-  await clock.settle()
-  expect(beneath.asks.slice(before).map(asked => asked.question)).toEqual(['Pick'])
-
-  const beforeOpen = beneath.asks.length
-  await ask($, OPEN_ROUND, 'toolu_3')
-  await clock.settle()
-  expect(beneath.asks.slice(beforeOpen).map(asked => asked.question)).toEqual(['Which branch?', 'Which tag?'])
-})
-
-test('the rows above the offer list each question with its recommended label, for the offer only', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  const other: Asked = { question: 'Another question?', header: 'Other', labels: ['Yes', 'No'] }
-  const during: Record<string, string[]> = {}
-  beneath.reply(async (asked, index) => {
-    if (index === 0) {
-      during.offer = await drawnAbove($, asked)
-      during.other = await drawnAbove($, other)
-      during.questionAsOffer = await drawnAbove($, { ...OFFER, question: 'Which branch?' })
-
-      return REVIEW
-    }
-    during.question = await drawnAbove($, asked)
-    during.offerAsQuestion = await drawnAbove($, OFFER)
-
-    return asked.labels[0]
-  })
-
-  await ask($, ROUND)
-  await clock.settle()
-
-  expect(during.offer).toEqual(['Release plan', '1. Which branch? → Release', '2. Which tag? → Latest'])
-  expect(during.other).toEqual([])
-  expect(during.questionAsOffer).toEqual([])
-  expect(during.question).toEqual(['Release plan'])
-  expect(during.offerAsQuestion).toEqual([])
-  expect(await drawnAbove($, OFFER)).toEqual([])
-})
-
-test('where the pane is drawn at once no offer is asked', async ($, on) => {
+test('a pane drawn at once sets no status line and opens no dialog', async ($, on) => {
   const { beneath, clock } = await session(on, $, 'drawn')
   const answer = ask($, ROUND)
   await clock.settle()
@@ -1424,25 +952,110 @@ test('where the pane is drawn at once no offer is asked', async ($, on) => {
   await enter(ui)
 
   expect(sentText(await answer)).toBe(SENT_RECOMMENDED)
-  expect(beneath.asks).toEqual([])
+  expect(beneath.statuses).toEqual([])
+  expect(beneath.dialogs).toEqual([])
   await ui.unmount()
 })
 
+test('the question command opens the waiting round at its title and rows, and the options pressed and sent come back as JSON text, the status line cleared', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  const answer = ask($, ROUND)
+  await clock.settle()
+
+  await typeQuestion($, beneath)
+  await clock.advance(POLL_MS)
+
+  expect(beneath.opens).toHaveLength(3)
+  expect(beneath.opens[1]).toMatchObject({ id: PANE_ID, title: 'Release plan', focus: true, closeOnEscape: true, columns: 120, rows: beneath.opens[0]?.rows })
+  expect(beneath.opens[1]?.wait).toBeUndefined()
+  expect(beneath.opens[2]).toMatchObject({ id: PANE_ID, title: 'Release plan', wait: true })
+  const ui = await drawn($)
+  await enter(ui)
+  await enter(ui)
+  await enter(ui)
+
+  expect(sentText(await answer)).toBe(SENT_RECOMMENDED)
+  expect(beneath.statuses.at(-1)).toBeUndefined()
+  expect(beneath.dialogs).toEqual([])
+  await ui.unmount()
+})
+
+test('closing the pane opened by the question command returns a cancelled round with the answers given', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  const answer = ask($, ROUND)
+  await clock.settle()
+  await typeQuestion($, beneath)
+  await clock.advance(POLL_MS)
+  const ui = await drawn($)
+  await enter(ui)
+
+  beneath.endBy('person')
+
+  expect(sentText(await answer)).toBe('{"cancelled":true,"answers":[{"id":"q1","choice":"b"}]}')
+  expect(beneath.statuses.at(-1)).toBeUndefined()
+  await ui.unmount()
+})
+
+test('the question command is registered at session start to run while the turn is held', async ($, on) => {
+  const { beneath } = await session(on, $, 'drawn')
+
+  expect(beneath.commands).toHaveLength(1)
+  expect(beneath.commands[0]).toMatchObject({ name: QUESTION_COMMAND, immediate: true })
+  expect(beneath.commands[0]?.description).toBeTruthy()
+})
+
+test('the question command run again while the pane is placed fails nothing and leaves the round answerable', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'narrow')
+  const answer = ask($, ROUND)
+  await clock.settle()
+  await typeQuestion($, beneath)
+  await clock.advance(POLL_MS)
+
+  const again = await typeQuestion($, beneath)
+  const ui = await drawn($)
+  await enter(ui)
+  await enter(ui)
+  await enter(ui)
+
+  expect(again.text).toBeTruthy()
+  expect(sentText(await answer)).toBe(SENT_RECOMMENDED)
+  await ui.unmount()
+})
+
+test('the question command with no round waiting says so and opens no pane', async ($, on) => {
+  const { beneath } = await session(on, $, 'narrow')
+
+  const result = await typeQuestion($, beneath)
+
+  expect(result.text).toContain(NO_ROUND_WAITING)
+  expect(beneath.opens).toEqual([])
+})
+
+test('the question command after a round was sent, or closed unsent, says so and opens no pane', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const sent = ask($, ROUND, 'toolu_1')
+  await clock.settle()
+  const ui = await drawn($)
+  await enter(ui)
+  await enter(ui)
+  await enter(ui)
+  await sent
+  await ui.unmount()
+  const afterSent = await typeQuestion($, beneath)
+  const closed = ask($, ROUND, 'toolu_2')
+  await clock.settle()
+  beneath.endBy('person')
+  await closed
+  const opened = beneath.opens.length
+
+  const afterClosed = await typeQuestion($, beneath)
+
+  expect(afterSent.text).toContain(NO_ROUND_WAITING)
+  expect(afterClosed.text).toContain(NO_ROUND_WAITING)
+  expect(beneath.opens).toHaveLength(opened)
+})
+
 const LONG = 300
-
-/**
- * The terminal columns of a row, right only for the characters these tests use.
- *
- * ASCII, arrows, ellipses, Devanagari letters and their spacing marks take one column, kana, kanji and emoji two, and the emoji variation selector none.
- * It is no width function for other text.
- */
-const columnsOf = (row: string) =>
-  [...row].reduce((total, character) => {
-    const code = character.codePointAt(0) ?? 0
-    if (code === 0xfe0f) return total
-
-    return total + (code < 0x2500 ? 1 : 2)
-  }, 0)
 
 const longText = (mark: string) => `${mark}${'x'.repeat(LONG - mark.length)}`
 const LONG_OPTIONS = ['a', 'b', 'c', 'd', 'e', 'f'].map(id => ({ id, label: id === 'b' ? `${longText(`b-${id}`)}\nsecond line` : longText(`option-${id}`) }))
@@ -1455,45 +1068,6 @@ const LONG_ROUND: Round = {
     { id: 'q2', title: longText('second'), options: [{ id: 'a', label: longText('yes') }, { id: 'b', label: longText('no') }], recommended: 'a' },
   ],
 }
-
-test('long text reaches the dialog whole, a typed whole label names its option, and every row above stays one line', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  const above: string[][] = []
-  const typed = [REVIEW, LONG_OPTIONS[5]?.label, 'a']
-  beneath.reply(async (asked, index) => {
-    above.push(await drawnAbove($, asked))
-
-    return typed[index]
-  })
-
-  const result = await ask($, LONG_ROUND)
-  await clock.settle()
-
-  const [offer, first, second] = beneath.asks
-  expect(offer?.question).toBe('Accept all 2 recommended answers?')
-  expect(first?.question).toBe(longText('first'))
-  expect(first?.labels).toEqual(['d) ' + longText('option-d') + ' ★', ...['a', 'b', 'c'].map(id => `${id}) ${LONG_OPTIONS.find(option => option.id === id)?.label}`)])
-  expect(second?.question).toBe(longText('second'))
-  expect(second?.labels).toEqual([`a) ${longText('yes')} ★`, `b) ${longText('no')}`])
-  expect(choicesOf(result)).toEqual(['f', 'a'])
-  expect(above).toHaveLength(3)
-  for (const rows of above) {
-    expect(rows.length).toBeLessThanOrEqual(12)
-    expect(rows.some(row => /[\r\n]/.test(row))).toBe(false)
-  }
-  const wholeRows = [
-    { whole: [longText('round'), `1. ${longText('first')} → ${longText('option-d')}`, `2. ${longText('second')} → ${longText('yes')}`], columns: 159 },
-    { whole: [longText('round'), ...LONG_OPTIONS.map(option => `${option.id}) ${option.label.replace(/\s+/g, ' ')}`)], columns: 39 },
-  ]
-  for (const [at, { whole, columns }] of wholeRows.entries()) {
-    expect(above[at]?.length).toBe(whole.length)
-    for (const [row, text] of whole.entries()) {
-      const drawnRow = above[at]?.[row] ?? ''
-      expect(columnsOf(drawnRow), `row ${row} of dialog ${at}`).toBe(columns)
-      expect(drawnRow.endsWith('…') && text.startsWith(drawnRow.slice(0, -1)), `row ${row} of dialog ${at} starts as the text does`).toBe(true)
-    }
-  }
-})
 
 test('the pane draws each option of a long round whole and the summary cuts each title but draws each answer whole', async ($, on) => {
   const { beneath, clock } = await session(on, $, 'drawn')
@@ -1521,146 +1095,48 @@ test('the pane draws each option of a long round whole and the summary cuts each
   await ui.unmount()
 })
 
-/** A round of one recommended question per title, each with the same two options. */
-const titledRound = (titles: string[], title?: string): Round => ({
-  ...(title === undefined ? {} : { title }),
-  questions: titles.map((text, index) => ({ id: `q${index + 1}`, title: text, options: [{ id: 'a', label: 'Main' }, { id: 'b', label: 'Release' }], recommended: 'b' })),
+test('the tool answers with the JSON text as its result, the only shape the engine accepts for a plugin tool', async ($, on) => {
+  const { clock } = await session(on, $, 'drawn')
+  const answer = ask($, ROUND)
+  await clock.settle()
+  const ui = await drawn($)
+  await enter(ui)
+  await enter(ui)
+  await enter(ui)
+
+  const result = await answer
+
+  expect('result' in result ? result.result : undefined).toBe(SENT_RECOMMENDED)
+  expect(sentText(result)).toBe(SENT_RECOMMENDED)
+  await ui.unmount()
 })
 
-/** The rows above each dialog of a round, empty where the engine refused them, as the person answers with `reply`. */
-async function rowsAboveEach($: Engine, on: On, round: Round, reply: Reply) {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  const above: string[][] = []
-  beneath.reply(async (asked, index) => {
-    above.push(await drawnAbove($, asked).catch(() => []))
-
-    return reply(asked, index)
-  })
-  const result = await ask($, round)
-  await clock.settle()
-
-  return { above, result }
-}
-
-const wideTitles: Array<[string, (number: number) => string]> = [
-  ['an emoji', number => `Ship it 🚀 to production for region ${number} now?`],
-  ['Japanese text', number => `第${number}問 どのブランチを使いますか`],
-  ['pictographs drawn with the emoji variation selector', number => `Deploy ${['⚠️', '❤️', '☀️', '✔️'][number % 4]} to production for region ${number} now and then report back`],
-  ['symbols the engine draws wide though the width tables call them narrow', number => `Pick ☝ ✌ ☰ ⸺ 🏋 𝍠 for ${number} to production now and then report`],
-  ['Devanagari spacing marks', number =>`सवाल ${number} किताब कितना समय लगता कारण कारखाना महल जानकारी बाकी माना`],
-]
-
-for (const [name, titleOf] of wideTitles) {
-  test(`an offer of ten questions whose titles hold ${name} is drawn in twelve rows of at most 39 columns`, async ($, on) => {
-    const round = titledRound(Array.from({ length: 10 }, (_, index) => titleOf(index + 1)), 'Release plan')
-
-    const { above, result } = await rowsAboveEach($, on, round, (asked, index) => (index === 0 ? 'maybe' : asked.labels[0]))
-
-    const rows = above[1] ?? []
-    expect(rows).toHaveLength(12)
-    for (const [index, row] of rows.entries()) expect(columnsOf(row), `row ${index}`).toBeLessThanOrEqual(39)
-    expect(rows[1]?.startsWith('1. ')).toBe(true)
-    expect(rows[10]?.startsWith('10. ')).toBe(true)
-    expect(choicesOf(result)).toEqual(Array(10).fill('b'))
-  })
-}
-
-const yRow = (mark: string) => `${mark}${'y'.repeat(600)}`
-const channels = ['a', 'b', 'c', 'd', 'e', 'f'].map(id => ({ id, label: yRow(`${id} `) }))
-
-const cutCases: Array<{ name: string; round: Round; reply: Reply; dialog: number; rows: number; columns: number }> = [
-  {
-    name: 'twelve rows',
-    round: titledRound(Array.from({ length: 10 }, (_, index) => yRow(`question ${index + 1} `)), yRow('round ')),
-    reply: (asked, index) => (index === 0 ? 'maybe' : asked.labels[0]),
-    dialog: 1,
-    rows: 12,
-    columns: 39,
-  },
-  { name: 'seven rows', round: { title: yRow('round '), questions: [{ id: 'q1', title: 'Which?', options: channels }] }, reply: asked => asked.labels[0], dialog: 0, rows: 7, columns: 39 },
-  { name: 'six rows', round: titledRound(Array.from({ length: 6 }, (_, index) => yRow(`question ${index + 1} `))), reply: asked => asked.labels[0], dialog: 0, rows: 6, columns: 79 },
-  {
-    name: 'three rows',
-    round: titledRound([yRow('first '), yRow('second ')], yRow('round ')),
-    reply: asked => asked.labels[0],
-    dialog: 0,
-    rows: 3,
-    columns: 159,
-  },
-  {
-    name: 'one row',
-    round: { title: yRow('round '), questions: [{ id: 'q1', title: 'Which?', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }] }] },
-    reply: asked => asked.labels[0],
-    dialog: 0,
-    rows: 1,
-    columns: 479,
-  },
-]
-
-for (const { name, round, reply, dialog, rows, columns } of cutCases) {
-  test(`a long row above the dialog is cut to exactly the columns its share of the twelve rows allows, at ${name}`, async ($, on) => {
-    const { above } = await rowsAboveEach($, on, round, reply)
-
-    const drawnRows = above[dialog] ?? []
-    expect(drawnRows).toHaveLength(rows)
-    for (const [index, row] of drawnRows.entries()) {
-      expect(columnsOf(row), `row ${index}`).toBe(columns)
-      expect(row.endsWith('…')).toBe(true)
-    }
-  })
-}
-
-test('a wide character is never split by the cut, a cut never leaves the row over, and a row that fits is left whole', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  let seen: string[] = []
-  beneath.reply(async asked => {
-    seen = await drawnAbove($, asked).catch(() => [])
-
-    return asked.labels[0]
-  })
-  const sevenRows = (title: string): Round => ({ title, questions: [{ id: 'q1', title: 'Which channel?', options: ['a', 'b', 'c', 'd', 'e', 'f'].map(id => ({ id, label: `Channel ${id}` })) }] })
+test('a summary title is cut at 24 columns without splitting a wide character, never over, and a title that fits is left whole', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
   const variants: Array<[string, string]> = [
-    [`x${'漢'.repeat(100)}`, `x${'漢'.repeat(18)}…`],
-    [`xx${'漢'.repeat(100)}`, `xx${'漢'.repeat(18)}…`],
-    [`${'漢'.repeat(19)}x`, `${'漢'.repeat(19)}x`],
-    ['z'.repeat(39), 'z'.repeat(39)],
-    ['z'.repeat(40), `${'z'.repeat(38)}…`],
-    [`${'🚀'.repeat(30)}`, `${'🚀'.repeat(19)}…`],
-    [`x${'❤️'.repeat(100)}`, `x${'❤️'.repeat(18)}…`],
-    [`${'❤️'.repeat(100)}`, `${'❤️'.repeat(19)}…`],
+    [`x${'漢'.repeat(100)}`, `x${'漢'.repeat(11)}…`],
+    [`xx${'漢'.repeat(100)}`, `xx${'漢'.repeat(10)}…`],
+    ['漢'.repeat(12), '漢'.repeat(12)],
+    [`${'漢'.repeat(11)}x`, `${'漢'.repeat(11)}x`],
+    ['z'.repeat(24), 'z'.repeat(24)],
+    ['z'.repeat(25), `${'z'.repeat(23)}…`],
+    ['🚀'.repeat(30), `${'🚀'.repeat(11)}…`],
+    [`x${'❤️'.repeat(100)}`, `x${'❤️'.repeat(11)}…`],
+    ['❤️'.repeat(100), `${'❤️'.repeat(11)}…`],
   ]
 
   for (const [index, [title, expected]] of variants.entries()) {
-    await ask($, sevenRows(title), `toolu_${index}`)
+    const answer = ask($, { questions: [{ id: 'q1', title, options: [{ id: 'a', label: 'Main' }, { id: 'b', label: 'Release' }], recommended: 'b' }] }, `toolu_${index}`)
     await clock.settle()
+    const ui = await drawn($)
+    await next(ui)
+    const [row] = await summaryRows(ui)
 
-    expect(seen[0], title).toBe(expected)
+    expect(row?.startsWith(`${expected} `), title).toBe(true)
+    beneath.endBy('person')
+    await answer
+    await ui.unmount()
   }
-})
-
-for (const member of ['toString', 'constructor', '__proto__']) {
-  test(`a typed ${member} is no choice of the offer: it asks again with a notice`, async ($, on) => {
-    const { above, result } = await rowsAboveEach($, on, ROUND, (_, index) => [member, 'Accept all 2 ★'][index])
-
-    expect(sentText(result)).toBe(SENT_RECOMMENDED)
-    expect(above).toHaveLength(2)
-    expect(above[1]?.at(-1)).toBe(`Pick one of the two labels: "${member}" named neither choice`)
-  })
-}
-
-test('three typed names of inherited object members end the round in an error naming the offer, never as cancelled', async ($, on) => {
-  const { above, result } = await rowsAboveEach($, on, ROUND, (_, index) => ['toString', 'constructor', '__proto__'][index])
-
-  expect(above).toHaveLength(3)
-  expect(result.deny).toMatch(/offer/i)
-  expect(result.deny).not.toMatch(/cancelled/)
-})
-
-test('a typed review label with spaces around it reviews the questions one by one', async ($, on) => {
-  const { above, result } = await rowsAboveEach($, on, ROUND, asked => (asked.header === OFFER_HEADER ? ` ${REVIEW} ` : asked.labels[1]))
-
-  expect(above).toHaveLength(3)
-  expect(sentText(result)).toBe('{"cancelled":false,"answers":[{"id":"q1","choice":"a"},{"id":"q2","choice":"b"}]}')
 })
 
 const FOCUS_LINE = 'Click here or press ctrl+x tab to answer'
@@ -1750,8 +1226,11 @@ test('the buttons of a page and of the summary are drawn at least two cells apar
   await ui.unmount()
 })
 
-/** The pane as the engine draws it at a body width, with or without the keyboard. */
-const drawnAt = ($: Engine, bodyColumns: number, isFocused = true) => $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns, isFocused } })
+/** A body tall enough to show any page whole, so a layout test reads the page and not a scrollbar beside it. */
+const WHOLE_PAGE_BODY = { offset: 0, bodyRows: 500 }
+
+/** The pane as the engine draws it at a body width, with or without the keyboard, its body tall enough to show a page whole. */
+const drawnAt = ($: Engine, bodyColumns: number, isFocused = true) => $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns, isFocused, scroll: WHOLE_PAGE_BODY } })
 
 /** Whether a child is the Button of an option: the only buttons that carry a digit for a hotkey. */
 const isOptionButton = (child: unknown) => isNode(child) && child.type === 'Button' && /^[1-9]$/.test(String(child.props?.['hotkey']))
@@ -2279,7 +1758,7 @@ test('a summary of ten questions with one unanswered and no keyboard asks for at
   expect(asked).toBeGreaterThanOrEqual(drawnRows)
 })
 
-test('both opens of a round ask for 120 body columns beside the rows, and a pane left undrawn still runs the dialog', async ($, on) => {
+test('both opens of a round ask for 120 body columns beside the rows', async ($, on) => {
   const drawnSession = await session(on, $, 'drawn')
   const answer = ask($, ROUND)
   await drawnSession.clock.settle()
@@ -2289,14 +1768,366 @@ test('both opens of a round ask for 120 body columns beside the rows, and a pane
   await answer
 })
 
-test('a round whose pane is left undrawn asks for the columns once and is answered in the dialog', async ($, on) => {
-  const { beneath, clock } = await session(on, $, 'narrow')
-  beneath.reply(asked => asked.labels[0])
-  const result = ask($, ROUND)
-  await clock.settle()
-  const answered = await result
+/** The elements of a drawn tree in the order they are drawn, each as `[type, text]`, for the types asked for. */
+function drawnOrder(node: unknown, types: readonly string[]): Array<[string, string]> {
+  if (!isNode(node)) return []
+  const shownText = node.type === 'Markdown' ? String(node.props?.['text']) : textOf(node).replace(/\s+/g, ' ').trim()
+  const own: Array<[string, string]> = types.includes(String(node.type)) ? [[String(node.type), shownText]] : []
 
-  expect(beneath.opens[0]?.columns).toBe(120)
-  expect(beneath.asks.length).toBeGreaterThan(0)
-  expect(sentText(answered)).toContain('"cancelled":false')
+  return [...own, ...(node.children ?? []).flatMap(child => drawnOrder(child, types))]
+}
+
+/** The nodes from the root down to the first one that matches, or undefined when nothing matches. */
+function pathTo(node: unknown, matches: (node: Node) => boolean): Node[] | undefined {
+  if (!isNode(node)) return undefined
+  if (matches(node)) return [node]
+  for (const child of node.children ?? []) {
+    const below = pathTo(child, matches)
+    if (below !== undefined) return [node, ...below]
+  }
+
+  return undefined
+}
+
+const CONTEXT = '## Why now\n\nThe **release** branch freezes on Friday.\n\n- Option one ships today\n- Option two ships Monday'
+const SHORT_DESCRIPTION = 'Ships to staging on every merge; costs one runner minute per push.'
+const LONG_DESCRIPTION = 'Runs the whole suite on every push and keeps the artifacts for a month. '.repeat(6).trim().slice(0, 400)
+
+const contextRound = (): Round => ({
+  questions: [
+    {
+      id: 'q1',
+      title: 'Which pipeline?',
+      context: CONTEXT,
+      options: [
+        { id: 'a', label: 'Nightly', description: SHORT_DESCRIPTION },
+        { id: 'b', label: 'Manual' },
+        { id: 'c', label: 'Every push', description: LONG_DESCRIPTION },
+      ],
+    },
+  ],
+})
+
+test('a page draws the title, then the context as markdown verbatim, then each option with its description under its label', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, contextRound())
+  await clock.settle()
+  const ui = await drawnAt($, 80)
+
+  const order = drawnOrder(await ui.drawn(), ['Text', 'Markdown', 'Button']).filter(([, text]) => text !== '')
+  const positionOf = (text: string) => order.findIndex(([, drawnText]) => drawnText.includes(text))
+  const markdownAt = order.findIndex(([type]) => type === 'Markdown')
+  expect(order[markdownAt]?.[1]).toBe(CONTEXT)
+  expect(positionOf('Which pipeline?')).toBeLessThan(markdownAt)
+  expect(markdownAt).toBeLessThan(positionOf('Nightly'))
+  expect(positionOf('Nightly')).toBeLessThan(positionOf(SHORT_DESCRIPTION))
+  expect(positionOf(SHORT_DESCRIPTION)).toBeLessThan(positionOf('Manual'))
+  expect(positionOf('Manual')).toBeLessThan(positionOf('Every push'))
+  expect(positionOf('Every push')).toBeLessThan(positionOf(LONG_DESCRIPTION))
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('the context and the descriptions are drawn in the default foreground, wrapped and never cut', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, contextRound())
+  await clock.settle()
+  const ui = await drawnAt($, 80)
+
+  expect(LONG_DESCRIPTION).toHaveLength(400)
+  const [context] = await ui.findAll({ type: 'Markdown' })
+  expect(context?.props['text']).toBe(CONTEXT)
+  expect(isMuted(context?.props ?? {})).toBe(false)
+  for (const description of [SHORT_DESCRIPTION, LONG_DESCRIPTION]) {
+    const [text] = await textsShowing(ui, description)
+    expect(text?.props['wrap']).toBe('wrap')
+    expect(text?.props['color']).toBeUndefined()
+    expect(isMuted(text?.props ?? {})).toBe(false)
+  }
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('a description starts past the spine and the mark of its option, and an option without one draws no extra row', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, contextRound())
+  await clock.settle()
+  const ui = await drawnAt($, 80)
+
+  const tree = await ui.drawn()
+  const [nightly] = await optionRowsOf(ui)
+  const labelColumn = Number(nightly?.props['gap'] ?? 0) + textOf(nightly?.children[0]).length + '● '.length
+  const path = pathTo(tree, node => node.type === 'Text' && node.props?.['wrap'] === 'wrap' && textOf(node).trim() === SHORT_DESCRIPTION) ?? []
+  const indent = path.reduce((sum, node) => sum + Number(node.props?.['marginLeft'] ?? node.props?.['paddingLeft'] ?? 0), 0)
+  expect(indent).toBeGreaterThanOrEqual(labelColumn)
+  expect(await optionLabels(ui)).toEqual(['○ Nightly', '○ Manual', '○ Every push'])
+  const rows = layoutRows(tree)
+  const manual = rows.findIndex(row => row.includes('Manual'))
+  expect(rows[manual - 1]).toBe('')
+  expect(rows[manual + 1]).toBe('')
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('a page of a question with neither a context nor a description draws no markdown and no extra row', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, { questions: [{ id: 'q1', title: 'Pick', options: twoOptions }] })
+  await clock.settle()
+  const ui = await drawnAt($, 80)
+
+  expect(await ui.findAll({ type: 'Markdown' })).toHaveLength(0)
+  const rows = layoutRows(await ui.drawn())
+  const at = rows.findIndex(row => row === 'Pick')
+  expect(rows.slice(at, at + 5)).toEqual(['Pick', '', '▌ ○ A', '', 'Text ○ B'])
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('an empty context and an empty description draw nothing', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, { questions: [{ id: 'q1', title: 'Pick', context: '', options: [{ id: 'a', label: 'A', description: '' }, { id: 'b', label: 'B' }] }] })
+  await clock.settle()
+  const ui = await drawnAt($, 80)
+
+  expect(await ui.findAll({ type: 'Markdown' })).toHaveLength(0)
+  expect((await ui.findAll({ type: 'Text' })).filter(text => text.props['wrap'] === 'wrap').map(text => text.text)).toEqual(['Pick'])
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+/** The rows each round's open asked for, the rounds asked one after another in one session, each ended before the next. */
+async function askedFor($: Engine, on: On, ...rounds: Round[]) {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  for (const [index, round] of rounds.entries()) {
+    const answer = ask($, round, `toolu_${index}`)
+    await clock.settle()
+    beneath.endBy('person')
+    await answer
+  }
+
+  return rounds.map((_, index) => beneath.opens[index * 2]?.rows ?? 0)
+}
+
+/** The widest body the tests draw a page at. */
+const WIDEST_BODY = 80
+
+test('a round with empty new fields asks for the rows of its tallest page as a round without them', async ($, on) => {
+  const second = { id: 'q2', title: 'Pick again', options: twoOptions }
+  const [plain, empty] = await askedFor(
+    $,
+    on,
+    { questions: [{ id: 'q1', title: 'Pick', options: sixOptions }, second] },
+    { questions: [{ id: 'q1', title: 'Pick', context: '', options: sixOptions.map(option => ({ ...option, description: '' })) }, second] },
+  )
+
+  expect(empty).toBe(plain)
+})
+
+test('a three-line context and a 200-character description ask for at least their wrapped rows more', async ($, on) => {
+  const [bare, detailed] = await askedFor(
+    $,
+    on,
+    { questions: [{ id: 'q1', title: 'Pick', options: twoOptions }] },
+    { questions: [{ id: 'q1', title: 'Pick', context: 'one\ntwo\nthree', options: [{ id: 'a', label: 'A', description: 'x'.repeat(200) }, { id: 'b', label: 'B' }] }] },
+  )
+
+  expect((detailed ?? 0) - (bare ?? 0)).toBeGreaterThanOrEqual(3 + Math.ceil(200 / WIDEST_BODY))
+})
+
+test('a long one-line context and a description with newlines ask for their wrapped rows too', async ($, on) => {
+  const [bare, detailed] = await askedFor(
+    $,
+    on,
+    { questions: [{ id: 'q1', title: 'Pick', options: twoOptions }] },
+    { questions: [{ id: 'q1', title: 'Pick', context: 'y'.repeat(300), options: [{ id: 'a', label: 'A', description: 'first\nsecond\nthird' }, { id: 'b', label: 'B' }] }] },
+  )
+
+  expect((detailed ?? 0) - (bare ?? 0)).toBeGreaterThanOrEqual(Math.ceil(300 / WIDEST_BODY) + 3)
+})
+
+test('the tallest page decides the rows, not the sum of the pages', async ($, on) => {
+  const tall = { id: 'q1', title: 'Tall', context: 'a\nb\nc\nd\ne\nf\ng\nh\ni\nj', options: twoOptions }
+  const plain = { id: 'q2', title: 'Plain', options: twoOptions }
+  const [withPlain, withTallTwice, withoutTall] = await askedFor(
+    $,
+    on,
+    { questions: [tall, plain] },
+    { questions: [tall, { ...tall, id: 'q2' }] },
+    { questions: [{ ...plain, id: 'q1' }, plain] },
+  )
+
+  expect(withTallTwice).toBe(withPlain)
+  expect(withPlain ?? 0).toBeGreaterThanOrEqual((withoutTall ?? 0) + 10)
+})
+
+test('the summary still decides the rows when it is taller than every page', async ($, on) => {
+  const many = (extra: Record<string, unknown>) => Array.from({ length: 10 }, (_, index) => ({ id: `q${index}`, title: `Question ${index}`, options: twoOptions, ...(index === 0 ? extra : {}) }))
+  const [withContext, without] = await askedFor($, on, { questions: many({ context: 'one\ntwo' }) }, { questions: many({}) })
+
+  expect(withContext).toBe(without)
+})
+
+/** The track and thumb rows a mounted pane draws at its right edge, top to bottom: `│` for the track and `┃` for the thumb. */
+const barOf = async (ui: Pane) => (await ui.findAll({ type: 'Text' })).map(text => text.text).filter(text => text === '│' || text === '┃')
+
+/** Where the thumb sits in a drawn bar: the column's rows, the first thumb row and the thumb's length. */
+const thumbIn = (bar: readonly string[]) => ({ rows: bar.length, first: bar.indexOf('┃'), length: bar.filter(row => row === '┃').length })
+
+/** The pane drawn with its window over the page: `offset` rows scrolled, `bodyRows` shown. */
+const scrolledTo = ($: Engine, offset: number, bodyRows: number) => $.ui.mount({ ...PANE, props: { ...PANE.props, scroll: { offset, bodyRows } } })
+
+/** A page whose context and six options with their descriptions are far taller than ten rows. */
+const longRound = (): Round => ({
+  questions: [{ id: 'q1', title: 'Which pipeline?', context: CONTEXT.repeat(4), options: sixOptions.map(option => ({ ...option, description: LONG_DESCRIPTION })) }],
+})
+
+/** The engine telling the mod how many rows the tree has, as it does when the person scrolls the pane. */
+const reportRows = ($: Engine, offset: number, bodyRows: number, contentRows: number) =>
+  $.ui.scroll({ component: 'Pane', requestId: PANE_ID, offset, by: offset, bodyRows, contentRows, origin: { kind: 'person' } })
+
+const THUMB_CASES: ReadonlyArray<readonly [contentRows: number, bodyRows: number, offset: number, first: number, length: number]> = [
+  [40, 20, 0, 0, 10],
+  [40, 20, 20, 30, 10],
+  [40, 20, 10, 15, 10],
+  [1000, 20, 0, 0, 1],
+  [21, 20, 1, 2, 19],
+]
+
+for (const [contentRows, bodyRows, offset, first, length] of THUMB_CASES) {
+  test(`a thumb for ${contentRows} rows seen through ${bodyRows} at offset ${offset} starts at row ${first} and is ${length} rows long`, () => {
+    expect(thumbPlacement(contentRows, bodyRows, offset)).toEqual({ first, length })
+  })
+}
+
+test('a thumb at the end of the content ends on the last row of the window', () => {
+  for (const [contentRows, bodyRows] of [[21, 20], [40, 20], [1000, 20], [33, 7]] as const) {
+    const placement = thumbPlacement(contentRows, bodyRows, contentRows - bodyRows)
+
+    expect((placement?.first ?? 0) + (placement?.length ?? 0), `${contentRows} rows through ${bodyRows}`).toBe(contentRows)
+  }
+})
+
+test('content that fits the window has no thumb', () => {
+  expect(thumbPlacement(20, 20, 0)).toBeUndefined()
+  expect(thumbPlacement(5, 20, 0)).toBeUndefined()
+})
+
+test('a page taller than the body draws a track as tall as the window reaches, with the thumb inside the visible rows', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, longRound())
+  await clock.settle()
+  const top = await scrolledTo($, 0, 10)
+  const atTop = thumbIn(await barOf(top))
+  await top.unmount()
+  const lower = await scrolledTo($, 7, 10)
+  const atSeven = thumbIn(await barOf(lower))
+
+  expect(atTop.rows).toBe(10)
+  expect(atTop.first).toBe(0)
+  expect(atTop.length).toBeGreaterThanOrEqual(1)
+  expect(atTop.length).toBeLessThan(10)
+  expect(atSeven.rows).toBe(17)
+  expect(atSeven.first).toBeGreaterThan(7)
+  expect(atSeven.first + atSeven.length).toBeLessThanOrEqual(17)
+  beneath.endBy('person')
+  await answer
+  await lower.unmount()
+})
+
+test('the thumb is in the accent and the track in the default foreground', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, longRound())
+  await clock.settle()
+  const ui = await scrolledTo($, 3, 10)
+
+  const bars = (await ui.findAll({ type: 'Text' })).filter(text => text.text === '│' || text.text === '┃')
+  expect(bars.some(text => text.text === '┃')).toBe(true)
+  for (const text of bars) expect(text.props['color'], text.text).toBe(text.text === '┃' ? ACCENT : undefined)
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('the row count the engine reports takes the place of the estimate on the next draw', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, longRound())
+  await clock.settle()
+  const before = await scrolledTo($, 5, 10)
+  const estimated = thumbIn(await barOf(before))
+  await before.unmount()
+  await reportRows($, 5, 10, 25)
+  const after = await scrolledTo($, 5, 10)
+
+  expect(estimated.length).not.toBe(4)
+  expect(thumbIn(await barOf(after))).toEqual({ rows: 15, first: 7, length: 4 })
+  beneath.endBy('person')
+  await answer
+  await after.unmount()
+})
+
+test('a row count the engine reported for one page is not used for the next page', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const round: Round = { questions: [longRound().questions[0] as Round['questions'][number], { id: 'q2', title: 'Pick', options: twoOptions }] }
+  const answer = ask($, round)
+  await clock.settle()
+  const before = await scrolledTo($, 0, 10)
+  await before.unmount()
+  await reportRows($, 0, 10, 1000)
+  const first = await scrolledTo($, 0, 10)
+  const reported = thumbIn(await barOf(first))
+  await next(first, 1)
+  await first.unmount()
+  const second = await scrolledTo($, 0, 10)
+
+  expect(reported.length).toBe(1)
+  expect(thumbIn(await barOf(second)).length).toBeGreaterThan(1)
+  beneath.endBy('person')
+  await answer
+  await second.unmount()
+})
+
+test('a page that fits the body draws no track and no thumb', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, { questions: [{ id: 'q1', title: 'Pick', options: twoOptions }] })
+  await clock.settle()
+  const ui = await scrolledTo($, 0, 40)
+
+  expect(await barOf(ui)).toEqual([])
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('the summary of a two-question round that fits the body draws no track and no thumb', async ($, on) => {
+  const { beneath, clock, store } = await session(on, $, 'drawn')
+  store.leaveState(pressed(OPEN_ROUND, keysOf('end')))
+  const answer = ask($, OPEN_ROUND)
+  await clock.settle()
+  const ui = await scrolledTo($, 0, 40)
+
+  expect(await barOf(ui)).toEqual([])
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('the summary taller than the body draws the same track and thumb as a page', async ($, on) => {
+  const { beneath, clock, store } = await session(on, $, 'drawn')
+  store.leaveState(pressed(OPEN_ROUND, keysOf('end')))
+  const answer = ask($, OPEN_ROUND)
+  await clock.settle()
+  const ui = await scrolledTo($, 2, 8)
+
+  const placed = thumbIn(await barOf(ui))
+  expect(placed.rows).toBe(10)
+  expect(placed.first).toBeGreaterThanOrEqual(2)
+  expect(placed.length).toBeGreaterThanOrEqual(1)
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
 })
