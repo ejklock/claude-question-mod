@@ -4,6 +4,9 @@ export type StoredOption = { id: string; label: string; description?: string }
 /** One question of a stored round, as the model asked it. */
 export type StoredQuestion = { id: string; title: string; context?: string; options: StoredOption[]; recommended?: string }
 
+/** One question of the pending queue: as a round's, but its options are optional; without them the owner types the answer. */
+export type StoredQueuedQuestion = Omit<StoredQuestion, 'options'> & { options?: StoredOption[] }
+
 /** The option the owner chose or accepted for one question. */
 export type StoredAnswer = { id: string; choice: string }
 
@@ -24,12 +27,12 @@ export type PendingRound = {
   isSending?: true
 }
 
-/** An answer that reached the model: the option picked, or the dismissal. */
-export type StoredGiven = { id: string; choice: string } | { id: string; dismissed: true }
+/** An answer that reached the model: the option picked, the text typed, or the dismissal. */
+export type StoredGiven = { id: string; choice: string } | { id: string; text: string } | { id: string; dismissed: true }
 
 /** The questions the model queued that the owner has not answered, in the order they were queued, where the cursor stands among all their options, and the answers that reached the model. */
 export type PendingQueue = {
-  questions: StoredQuestion[]
+  questions: StoredQueuedQuestion[]
   /** The answers that reached the model, oldest first, the 100 most recent; absent in a queue stored before the record, which reads as none. */
   answered?: StoredGiven[]
   /** The option under the cursor, counted across every open question's options in order; absent while no question is open and in a queue stored before the cursor, which then stands on the first question's start option. */

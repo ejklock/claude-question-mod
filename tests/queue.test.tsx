@@ -2,9 +2,9 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { ClientKeyEvent, On, PaneCloseInput, PaneOpenArgs, PromptSubmitInput, RegisteredToolSpec, RenderSurface } from 'claude-code'
 
-import { dismiss, dismissalText, keptQueue, parsePending, parseQueue, pendingText, recordAnswer, restoreQuestion, unrecordAnswer } from '../core/queue'
+import { answerTyped, dismiss, dismissalText, keptQueue, parsePending, parseQueue, pendingText, pick, recordAnswer, restoreQuestion, unrecordAnswer } from '../core/queue'
 import { NO_SPINE } from '../hooks/look'
-import { QUEUE_KEYS, cursorAfterPick, moveCursor, queueKeyAction, underCursor } from '../hooks/queue'
+import { QUEUE_KEYS, answerKey, cursorAfterPick, fieldHasKeys, isAnswerKey, moveCursor, pendingTool, queueKeyAction, queueTool, underCursor } from '../hooks/queue'
 
 const PLUGIN = 'question-round'
 const ASK_PANE_ID = 'question-round'
@@ -1812,4 +1812,340 @@ test('a kept queue whose only question has no options opens no pane', async ($, 
   const { seen } = await startedOn($, on, { questions: [NO_OPTIONS_STORED] })
 
   expect(seen.opens).toHaveLength(0)
+})
+
+/** One question without options, which the owner answers by typing. */
+const typed = (id: string, extra: object = {}) => ({ id, title: `Title ${id}`, ...extra })
+
+const typedPushed = (id: string, text: string) => JSON.stringify({ pending_answer: { id, text } })
+
+/** The text fields of the pane, in the order of their questions. */
+const inputsOf = (ui: Drawn) => ui.findAll({ type: 'Input' })
+
+/** Types `text` into the field of the question at `index` and submits it with Enter. */
+async function submitTyped(ui: Drawn, index: number, text: string) {
+  const field = (await inputsOf(ui))[index]
+  await ui.input({ key: field?.key ?? '', text })
+}
+
+/** The elements a drawn tree holds that are not a Box, in drawing order. */
+function leavesOf(node: unknown): Node[] {
+  if (!isNode(node)) return []
+  if (node.type !== 'Box') return [node]
+
+  return (node.children ?? []).flatMap(leavesOf)
+}
+
+test('a question without options is valid, with its context and without a recommendation', () => {
+  const parsed = parseQueue({ questions: [typed('free', { context: 'Say it in a word' })] }, [])
+
+  expect(parsed).toEqual({ isValid: true, questions: [typed('free', { context: 'Say it in a word' })] })
+})
+
+test('an empty list of options is refused naming the options of the question, where an absent one is valid', () => {
+  expect(parseQueue({ questions: [typed('first'), typed('second', { options: [] })] }, [])).toMatchObject({ isValid: false, field: 'questions[1].options' })
+  expect(parseQueue({ questions: [typed('first')] }, [])).toMatchObject({ isValid: true })
+})
+
+test('one option is still refused naming the options, and two to six are still accepted', () => {
+  expect(parseQueue({ questions: [question('q', { options: [option('a')] })] }, [])).toMatchObject({ isValid: false, field: 'questions[0].options' })
+  expect(parseQueue({ questions: [withOptions('two', 2), withOptions('six', 6)] }, [])).toMatchObject({ isValid: true })
+  expect(parseQueue({ questions: [withOptions('seven', 7)] }, [])).toMatchObject({ isValid: false, field: 'questions[0].options' })
+})
+
+test('a question without options that carries a recommendation is refused naming the recommendation', () => {
+  expect(parseQueue({ questions: [named('first'), typed('free', { recommended: 'a' })] }, [])).toMatchObject({ isValid: false, field: 'questions[1].recommended' })
+})
+
+test('a question with options keeps its rules: the recommendation names an option, and option ids are unique', () => {
+  expect(parseQueue({ questions: [question('q', { recommended: 'z' })] }, [])).toMatchObject({ isValid: false, field: 'questions[0].recommended' })
+  expect(parseQueue({ questions: [question('q', { options: [option('a'), option('a')] })] }, [])).toMatchObject({ isValid: false, field: 'questions[0].options[1].id' })
+  expect(parseQueue({ questions: [question('q', { recommended: 'b' })] }, [])).toMatchObject({ isValid: true })
+})
+
+test('a control character in the context of a question without options is refused naming the context', () => {
+  expect(parseQueue({ questions: [typed('free', { context: 'bell\u0007' })] }, [])).toMatchObject({ isValid: false, field: 'questions[0].context' })
+})
+
+test('the ask tool still refuses a question without options naming its options, and opens no pane', async ($, on) => {
+  const { seen } = await session(on, $)
+
+  const refused = await ask($, { questions: [typed('free')] })
+
+  expect(refused.deny).toContain('questions[0].options')
+  expect(seen.opens).toHaveLength(0)
+})
+
+test('a queue call with a question without options is accepted and opens the pending pane', async ($, on) => {
+  const { seen, clock } = await session(on, $)
+
+  const result = await queue($, { questions: [typed('free')] })
+  await clock.settle()
+
+  expect(sentText(result)).toBe('{"queued":["free"]}')
+  expect(seen.opens).toHaveLength(1)
+})
+
+test('a kept queue keeps a question without options and drops one whose options are an empty list', () => {
+  const read = keptQueue({ questions: [typed('free'), NO_OPTIONS_STORED, named('first'), typed('recommends', { recommended: 'a' })] })
+
+  expect(read.questions).toEqual([typed('free'), named('first')])
+})
+
+test('pending returns a question without options as queued', async ($, on) => {
+  const { clock } = await session(on, $)
+  await queue($, { questions: [typed('free'), named('first')] })
+  await clock.settle()
+
+  expect(sentText(await pending($))).toBe(JSON.stringify({ open: [typed('free'), named('first')], answered: [] }))
+})
+
+test('a typed answer is one JSON line with the text verbatim and takes the question out of the open ones, reporting its place', () => {
+  const open = [named('first'), typed('free'), named('third')]
+  const answered = answerTyped(open, 'free', '  eu  ')
+
+  expect(answered?.text).toBe('{"pending_answer":{"id":"free","text":"  eu  "}}')
+  expect(answered?.open).toEqual([named('first'), named('third')])
+  expect(answered?.question).toEqual(typed('free'))
+  expect(answered?.index).toBe(1)
+  expect(answered?.given).toEqual({ id: 'free', text: '  eu  ' })
+})
+
+test('a typed answer that is empty after trimming, for a question that has options or for an id that is not open does nothing', () => {
+  const open = [named('first'), typed('free')]
+
+  expect(answerTyped(open, 'free', '')).toBeUndefined()
+  expect(answerTyped(open, 'free', ' \t\n ')).toBeUndefined()
+  expect(answerTyped(open, 'first', 'a')).toBeUndefined()
+  expect(answerTyped(open, 'unknown', 'a')).toBeUndefined()
+})
+
+test('picking an option of a question without options does nothing', () => {
+  expect(pick([typed('free')], 'free', 'a')).toBeUndefined()
+})
+
+test('the record keeps a typed answer, and taking one out removes that entry whole and no other of the question', () => {
+  const record = [{ id: 'free', text: 'eu' }, given('free', 'eu'), dismissed('free'), { id: 'free', text: 'us' }]
+
+  expect(recordAnswer([], { id: 'free', text: 'eu' })).toEqual([{ id: 'free', text: 'eu' }])
+  expect(unrecordAnswer(record, { id: 'free', text: 'eu' })).toEqual([given('free', 'eu'), dismissed('free'), { id: 'free', text: 'us' }])
+  expect(unrecordAnswer(record, { id: 'free', text: 'other' })).toEqual(record)
+  expect(unrecordAnswer(record, dismissed('free'))).toEqual([{ id: 'free', text: 'eu' }, given('free', 'eu'), { id: 'free', text: 'us' }])
+  expect(unrecordAnswer(record, given('free', 'eu'))).toEqual([{ id: 'free', text: 'eu' }, dismissed('free'), { id: 'free', text: 'us' }])
+})
+
+test('a kept record holds a typed answer and drops one without text', () => {
+  const read = keptQueue({ questions: [], answered: [{ id: 'free', text: 'eu' }, { id: 'none', text: '' }, { id: 'num', text: 3 }, given('a', 'x')] })
+
+  expect(read.answered).toEqual([{ id: 'free', text: 'eu' }, given('a', 'x')])
+})
+
+test('a question without options draws one text field after its title and its Dismiss row after it, with no option button', async ($, on) => {
+  const { ui } = await queuedWithCursor($, on, undefined, [typed('free')])
+
+  const fields = await inputsOf(ui)
+  expect(fields).toHaveLength(1)
+  expect(fields[0]?.props).toMatchObject({ placeholder: 'Type your answer', submitLabel: 'send' })
+  expect(await labelsOf(ui)).toEqual([])
+  const leaves = leavesOf(await ui.drawn())
+  const from = leaves.findIndex(leaf => textOf(leaf) === 'Title free')
+  expect(leaves.slice(from, from + 5).map(leaf => leaf.type)).toEqual(['Text', 'Text', 'Input', 'Text', 'Button'])
+  expect(textOf(leaves[from + 4])).toBe(DISMISS)
+  await ui.unmount()
+})
+
+test('each question without options has a text field of its own, keyed by its question', async ($, on) => {
+  const { ui } = await queuedWithCursor($, on, undefined, [typed('one'), named('mid'), typed('two')])
+
+  const keys = (await inputsOf(ui)).map(field => field.key)
+  expect(keys).toEqual([answerKey('one'), answerKey('two')])
+  expect(new Set(keys).size).toBe(2)
+  await ui.unmount()
+})
+
+test('submitting a typed answer pushes one plugin message with the text as typed, takes the question out and records the answer', async ($, on) => {
+  const { ui, seen, clock } = await queuedWithCursor($, on, undefined, [typed('free'), named('first')])
+
+  await submitTyped(ui, 0, '  eu  ')
+  await clock.settle()
+
+  expect(seen.prompts).toHaveLength(1)
+  expect(seen.prompts[0]).toMatchObject({ text: typedPushed('free', '  eu  '), wait: false })
+  expect(seen.prompts[0]?.text).toBe('{"pending_answer":{"id":"free","text":"  eu  "}}')
+  expect(seen.prompts[0]?.origin).toMatchObject({ kind: 'plugin', name: PLUGIN })
+  expect(seen.prompts[0]?.origin).not.toHaveProperty('asUser')
+  expect(await titlesOf(ui)).toEqual(['Title first'])
+  expect(await inputsOf(ui)).toHaveLength(0)
+  expect(sentText(await pending($))).toBe(JSON.stringify({ open: [named('first')], answered: [{ id: 'free', text: '  eu  ' }] }))
+  expect(seen.toasts).toEqual([])
+  await ui.unmount()
+})
+
+test('submitting the answer of the only open question closes the pending pane', async ($, on) => {
+  const { ui, seen, clock } = await queuedWithCursor($, on, undefined, [typed('free')])
+
+  await submitTyped(ui, 0, 'eu')
+  await clock.settle()
+
+  expect(seen.closes.map(each => each.id)).toEqual([PENDING_PANE_ID])
+  await ui.unmount()
+})
+
+test('submitting an empty text or one of blanks pushes nothing and leaves the question open', async ($, on) => {
+  const { ui, seen, clock } = await queuedWithCursor($, on, undefined, [typed('free')])
+
+  await submitTyped(ui, 0, '')
+  await submitTyped(ui, 0, '   ')
+  await clock.settle()
+
+  expect(seen.prompts).toHaveLength(0)
+  expect(await titlesOf(ui)).toEqual(['Title free'])
+  expect(sentText(await pending($))).toBe(JSON.stringify({ open: [typed('free')], answered: [] }))
+  await ui.unmount()
+})
+
+test('a typed answer whose push is refused gives the question back with a toast and no record entry', async ($, on) => {
+  const { ui, seen, clock } = await queuedWithCursor($, on, undefined, [named('first'), typed('free')])
+  seen.refuse.submit = { drop: 'busy' }
+
+  await submitTyped(ui, 0, 'eu')
+  await clock.settle()
+
+  expect(seen.toasts).toHaveLength(1)
+  expect(seen.toasts[0]).toContain('free')
+  expect(seen.toasts[0]).toContain('busy')
+  expect(await titlesOf(ui)).toEqual(['Title first', 'Title free'])
+  expect(sentText(await pending($))).toBe(JSON.stringify({ open: [named('first'), typed('free')], answered: [] }))
+  await ui.unmount()
+})
+
+test('a typed answer whose push is rejected gives the question back at its place', async ($, on) => {
+  const { ui, seen, clock } = await queuedWithCursor($, on, undefined, [typed('free'), named('first')])
+  seen.refuse.submit = { reject: 'engine down' }
+
+  await submitTyped(ui, 0, 'eu')
+  await clock.settle()
+
+  expect(await titlesOf(ui)).toEqual(['Title free', 'Title first'])
+  expect(seen.toasts[0]).toContain('prompt.submit')
+  await ui.unmount()
+})
+
+test('the arrows cross from the last option of the question before a typed one to the first option of the one after it, never resting on the typed one', () => {
+  const open = [named('first'), typed('free'), triple('third')]
+  const at = (cursor: number) => underCursor(open, cursor)
+
+  expect(at(1)).toEqual({ id: 'first', choice: 'b' })
+  expect(at(moveCursor(open, 1, 'next'))).toEqual({ id: 'third', choice: 'a' })
+  expect(at(moveCursor(open, 2, 'previous'))).toEqual({ id: 'first', choice: 'b' })
+  expect(at(moveCursor(open, 4, 'next'))).toEqual({ id: 'third', choice: 'c' })
+  expect(at(moveCursor(open, 0, 'previous'))).toEqual({ id: 'first', choice: 'a' })
+})
+
+test('a queue of typed questions alone has no option under the cursor', () => {
+  expect(underCursor([typed('one'), typed('two')], undefined)).toBeUndefined()
+  expect(underCursor([typed('one'), typed('two')], 3)).toBeUndefined()
+  expect(moveCursor([typed('one')], undefined, 'next')).toBe(0)
+})
+
+test('a typed question first leaves the cursor on the first option of the question after it', () => {
+  expect(underCursor([typed('free'), named('first')], undefined)).toEqual({ id: 'first', choice: 'a' })
+})
+
+test('with the cursor across a typed question the spine, the digits and the shortcut line follow the question under the cursor', async ($, on) => {
+  const crossed = await queuedWithCursor($, on, 2, [named('first'), typed('free'), triple('third')])
+
+  expect(await spineRows(crossed.ui)).toEqual(['▌ ○ third-a'])
+  expect(await hotkeysOf(crossed.ui)).toEqual([undefined, undefined, '1', '2', '3'])
+  expect((await rowsDrawn(crossed.ui)).at(-1)).toBe('↑↓ move · 1-3 pick · Enter pick · d dismiss')
+  await crossed.ui.unmount()
+})
+
+test('with the cursor before a typed question the shortcut line counts the options of the question under it', async ($, on) => {
+  const { ui } = await queuedWithCursor($, on, 1, [named('first'), typed('free'), triple('third')])
+
+  expect(await spineRows(ui)).toEqual(['▌ ○ first-b'])
+  expect((await rowsDrawn(ui)).at(-1)).toBe('↑↓ move · 1-2 pick · Enter pick · d dismiss')
+  await ui.unmount()
+})
+
+test('the Dismiss of a question without options carries no key with the cursor on the question before it', async ($, on) => {
+  const before = await queuedWithCursor($, on, 0, [named('first'), typed('free'), triple('third')])
+
+  expect((await dismissButtons(before.ui)).map(button => button.props['hotkey'])).toEqual(['d', undefined, undefined])
+  await before.ui.unmount()
+})
+
+test('the Dismiss of a question without options carries no key with the cursor on the question after it', async ($, on) => {
+  const after = await queuedWithCursor($, on, 2, [named('first'), typed('free'), triple('third')])
+
+  expect((await dismissButtons(after.ui)).map(button => button.props['hotkey'])).toEqual([undefined, undefined, 'd'])
+  await after.ui.unmount()
+})
+
+test('pressing the Dismiss of a question without options pushes its dismissal and takes it out', async ($, on) => {
+  const { ui, seen, clock } = await queuedWithCursor($, on, undefined, [named('first'), typed('free')])
+
+  await pressDismiss(ui, 1)
+  await clock.settle()
+
+  expect(seen.prompts.map(prompt => prompt.text)).toEqual([dismissalText('free')])
+  expect(await titlesOf(ui)).toEqual(['Title first'])
+  await ui.unmount()
+})
+
+test('answering a typed question before the cursor keeps the cursor on the option it was on', async ($, on) => {
+  const { ui, clock } = await queuedWithCursor($, on, 2, [typed('free'), named('first'), named('second')])
+
+  await submitTyped(ui, 0, 'eu')
+  await clock.settle()
+
+  expect(await spineRows(ui)).toEqual(['▌ ○ second-a'])
+  await ui.unmount()
+})
+
+test('the rows the open asks for are the rows drawn, for one question without options', async ($, on) => {
+  const { asked, drawnRows } = await askedAndDrawn($, on, [typed('free')])
+
+  // hint, header, blank, title, blank, the text field, blank, the Dismiss row, blank, shortcut line
+  expect(drawnRows).toBe(1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1)
+  expect(asked).toBe(drawnRows)
+})
+
+test('the rows the open asks for are the rows drawn, for a question without options and a question of three options', async ($, on) => {
+  const { asked, drawnRows } = await askedAndDrawn($, on, [typed('free'), withOptions('three', 3)])
+
+  // hint, header, blank, the typed question of 5 rows, two blank rows, the three-option question of title, blank, five option rows, blank and the Dismiss row, blank, shortcut line
+  expect(drawnRows).toBe(1 + 1 + 1 + 5 + 2 + (1 + 1 + 5 + 1 + 1) + 1 + 1)
+  expect(asked).toBe(drawnRows)
+})
+
+test('the queue description says options are optional, a question without them takes a typed answer, and names the text line that arrives', () => {
+  expect(queueTool.description).toContain('`options` is optional')
+  expect(queueTool.description).toContain('without options the owner types the answer')
+  expect(queueTool.description).toContain('{"pending_answer":{"id":"<question id>","text":"<typed text>"}}')
+})
+
+test('the pending description names the typed answer in the answers it lists', () => {
+  expect(pendingTool.description).toContain('{"id":"<question id>","text":"<typed text>"}')
+})
+
+test('the pane leaves its keys to a field only while the field of a question open now without options has the ring', () => {
+  const open = [named('first'), typed('free')]
+
+  expect(fieldHasKeys(undefined, open)).toBe(false)
+  expect(fieldHasKeys('pick-0-0', open)).toBe(false)
+  expect(fieldHasKeys('dismiss-1', open)).toBe(false)
+  expect(fieldHasKeys(answerKey('free'), open)).toBe(true)
+  expect(fieldHasKeys(answerKey('gone'), open)).toBe(false)
+  expect(fieldHasKeys(answerKey('first'), open)).toBe(false)
+  expect(fieldHasKeys(answerKey('free'), [named('first')])).toBe(false)
+})
+
+test('an element is a text field of the pane by its key alone, and a button or nothing is not', () => {
+  expect(isAnswerKey(answerKey('free'))).toBe(true)
+  expect(isAnswerKey(answerKey('with space'))).toBe(true)
+  expect(isAnswerKey('pick-0-0')).toBe(false)
+  expect(isAnswerKey('dismiss-1')).toBe(false)
+  expect(isAnswerKey(undefined)).toBe(false)
 })
