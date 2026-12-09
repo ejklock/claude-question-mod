@@ -18,7 +18,7 @@ export type Presses = {
 /** Everything a page or the summary is drawn from. */
 export type Drawing = {
   /** The elements the drawing uses, as the engine resolves them for the pane. */
-  elements: Pick<Terminal, 'Box' | 'Button' | 'Progress' | 'Text'>
+  elements: Pick<Terminal, 'Box' | 'Button' | 'Markdown' | 'Progress' | 'Text'>
   pending: PendingRound
   presses: Presses
   /** The option under the cursor on the page shown, by position. */
@@ -43,11 +43,19 @@ const BUTTON_GAP = 2
 const FOOTER_GAP_ROWS = 1
 /** Blank rows between the question title and the first option. */
 const TITLE_GAP_ROWS = 1
+/** Blank rows between the question title and its context. */
+const CONTEXT_GAP_ROWS = 1
+/** Cells between the spine, the button and the word `recommended` of an option row. */
+const OPTION_ROW_GAP = 1
+/** The cells of the mark before an option label, `●` or `○`, and the space after it. */
+const MARK_CELLS = 2
 /** The cells the summary gives each question's title before its answer. */
 const SUMMARY_TITLE_COLUMNS = 24
 /** The accent spine drawn before the option under the cursor, and the blank of the same width before the others. */
 const SPINE = '▌'
 const NO_SPINE = ' '
+/** The cells a description is indented by, so it starts under the label: past the spine, the gap and the mark. */
+const DESCRIPTION_INDENT = SPINE.length + OPTION_ROW_GAP + MARK_CELLS
 
 const singleLine = (text: string) => text.replace(/\s+/g, ' ')
 
@@ -100,7 +108,7 @@ function optionRow({ elements: { Box, Button, Text }, pending, presses, cursor }
   const isUnderCursor = index === cursor
 
   return (
-    <Box key={`option-row-${index}`} gap={1}>
+    <Box key={`option-row-${index}`} gap={OPTION_ROW_GAP}>
       <Text {...colored(isUnderCursor ? ACCENT : undefined)}>{isUnderCursor ? SPINE : NO_SPINE}</Text>
       <Button key={`option-${index}`} plain hotkey={String(index + 1)} label={optionLabel(question, pending.given, index)} onPress={() => presses.choose(index)} />
       {option?.id === question.recommended && <Text italic>recommended</Text>}
@@ -108,17 +116,33 @@ function optionRow({ elements: { Box, Button, Text }, pending, presses, cursor }
   )
 }
 
+/** One option as the row of its button, with its description wrapped under the label when it has one. */
+function optionBlock(drawing: Drawing, question: Question, index: number) {
+  const { Box, Text } = drawing.elements
+  const description = question.options[index]?.description
+  if (description === undefined || description === '') return optionRow(drawing, question, index)
+
+  return (
+    <Box key={`option-block-${index}`} flexDirection="column">
+      {optionRow(drawing, question, index)}
+      <Box marginLeft={DESCRIPTION_INDENT}>
+        <Text wrap="wrap">{description}</Text>
+      </Box>
+    </Box>
+  )
+}
+
 /**
  * Draws the page of the question the stored round is on.
  *
- * One column at every width: the header, the place line, the question and its options, with a blank row between the question and its first option. Each option is a row apart from the next by a blank row: the accent spine before the one under the cursor, which the arrows move without choosing, `●` for the chosen or recommended option and `○` for the others, and the word `recommended` after the recommended label. A digit, a click or Enter picks an option. A blank row stands above the buttons and another between the buttons and the shortcut line.
+ * One column at every width: the header, the place line, the question and its options. A blank row follows the question title, then the context when the question has one, drawn by the engine's Markdown, then a blank row before the first option. Each option is a row apart from the next by a blank row: the accent spine before the one under the cursor, which the arrows move without choosing, `●` for the chosen or recommended option and `○` for the others, and the word `recommended` after the recommended label. A description the option has is wrapped under its label, indented past the spine and the mark, in the default foreground. A digit, a click or Enter picks an option. A blank row stands above the buttons and another between the buttons and the shortcut line.
  *
  * @param {Drawing} drawing - The elements, the stored round and what a press does.
  * @param {Question} question - The question on the page.
  * @returns The tree to draw in the pane.
  */
 export function drawPage(drawing: Drawing, question: Question) {
-  const { Box, Button, Text } = drawing.elements
+  const { Box, Button, Markdown, Text } = drawing.elements
   const { page, round } = drawing.pending
 
   return (
@@ -129,8 +153,13 @@ export function drawPage(drawing: Drawing, question: Question) {
         <Text bold wrap="wrap">
           {question.title}
         </Text>
+        {question.context !== undefined && question.context !== '' && (
+          <Box marginTop={CONTEXT_GAP_ROWS}>
+            <Markdown text={question.context} />
+          </Box>
+        )}
         <Box flexDirection="column" gap={1} marginTop={TITLE_GAP_ROWS}>
-          {question.options.map((_, index) => optionRow(drawing, question, index))}
+          {question.options.map((_, index) => optionBlock(drawing, question, index))}
         </Box>
         <Box justifyContent="space-between" gap={BUTTON_GAP} marginTop={FOOTER_GAP_ROWS} marginBottom={FOOTER_GAP_ROWS}>
           <Button key="back" variant="secondary" hotkey="p" label="← Back" onPress={() => drawing.presses.back()} />

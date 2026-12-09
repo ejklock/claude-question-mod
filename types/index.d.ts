@@ -1,8 +1,8 @@
 /** One option of a stored question. */
-export type StoredOption = { id: string; label: string }
+export type StoredOption = { id: string; label: string; description?: string }
 
 /** One question of a stored round, as the model asked it. */
-export type StoredQuestion = { id: string; title: string; options: StoredOption[]; recommended?: string }
+export type StoredQuestion = { id: string; title: string; context?: string; options: StoredOption[]; recommended?: string }
 
 /** The option the owner chose or accepted for one question. */
 export type StoredAnswer = { id: string; choice: string }

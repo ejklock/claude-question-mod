@@ -4,15 +4,20 @@ import type { Static } from './vendor/typebox.mjs'
 const MIN_OPTIONS = 2
 const MAX_OPTIONS = 6
 
+/** A control character the pane refuses in text it draws: every one but tab and newline. */
+const REFUSED_CONTROL = /(?![\t\n])\p{Cc}/u
+
 const optionSchema = Type.Object({
   id: Type.String({ minLength: 1 }),
   label: Type.String({ minLength: 1 }),
+  description: Type.Optional(Type.String()),
 })
 
 /** The JSON Schema of one question, shared by every tool that asks one. Cross-field rules live in `questionViolation`. */
 export const questionSchema = Type.Object({
   id: Type.String({ minLength: 1 }),
   title: Type.String({ minLength: 1 }),
+  context: Type.Optional(Type.String()),
   options: Type.Array(optionSchema, { minItems: MIN_OPTIONS, maxItems: MAX_OPTIONS }),
   recommended: Type.Optional(Type.String()),
 })
@@ -93,15 +98,21 @@ export function schemaViolation(errors: ReturnType<typeof Errors>, root: string)
 }
 
 /**
- * The first rule a schema cannot express that one question breaks: unique option ids, and `recommended` naming an option.
+ * The first rule a schema cannot express that one question breaks: a control character other than tab and newline in the context or a description, unique option ids, and `recommended` naming an option.
  *
  * @param {Question} question - The question to check.
  * @param {string} at - The question's path in the input, such as `questions[0]`.
  * @returns {Violation | undefined} The field path and message of the first violation, or undefined when the question holds.
  */
 export function questionViolation(question: Question, at: string): Violation | undefined {
+  if (question.context !== undefined && REFUSED_CONTROL.test(question.context)) {
+    return { field: `${at}.context`, message: 'holds a control character other than tab and newline' }
+  }
   const optionIds = new Set<string>()
   for (const [position, option] of question.options.entries()) {
+    if (option.description !== undefined && REFUSED_CONTROL.test(option.description)) {
+      return { field: `${at}.options[${position}].description`, message: 'holds a control character other than tab and newline' }
+    }
     if (optionIds.has(option.id)) return { field: `${at}.options[${position}].id`, message: `duplicates the id of an earlier option: ${option.id}` }
     optionIds.add(option.id)
   }

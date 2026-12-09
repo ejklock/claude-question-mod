@@ -1,7 +1,7 @@
 import type { Hook, HookFailure, Register } from 'claude-code'
 
 import { acceptedAnswers, givenAnswers, parseRound, resultText, roundSchema } from '../core/round'
-import type { Round, RoundResult } from '../core/round'
+import type { Option, Question, Round, RoundResult } from '../core/round'
 import type { PendingRound } from '../types'
 import { askRound, registerDialog } from './dialog'
 import { PANE_ID, claimRound, registerPane, takeRound } from './pane'
@@ -24,6 +24,10 @@ const PLACE_ROWS = 1
 const TITLE_ROWS = 1
 // The blank row between the question title and the first option of a page.
 const TITLE_GAP_ROWS = 1
+// The blank row between the question title and its context.
+const CONTEXT_GAP_ROWS = 1
+// Columns a context and a description are assumed to wrap at. The pane's width is unknown when it opens and the engine docks it at most 45% of the terminal, so this is that share of the narrowest terminal the pane is drawn in (144 columns), less the indent of a description; asking for more rows than the text takes is harmless, since the engine caps the rows and the body scrolls.
+const WRAP_COLUMNS = 60
 const BUTTON_ROWS = 1
 // The blank row above the buttons of a page, and the one between the buttons and the shortcut line of a page and of the summary.
 const PAGE_BUTTON_GAP_ROWS = 2
@@ -40,23 +44,31 @@ const SUMMARY_CHROME_ROWS = FOCUS_LINE_ROWS + HEADER_ROWS + HEADER_GAP_ROWS + SU
 const RESERVED: ReadonlySet<string> = new Set(['tool', 'tool_use_id', 'agentId', 'requestMeta'])
 
 const DESCRIPTION = [
-  'Ask the owner a whole round of decisions at once in a pane, and get one answer per question.',
-  'Input: { title?: string, questions: [{ id: string, title: string, options: [{ id: string, label: string }], recommended?: string }] } with at least 1 question.',
-  'Ids are stable, non-empty strings: question ids are unique in the round, option ids unique within their question.',
-  'Each question has 2 to 6 options. `recommended` is the id of one of its options: the pane preselects it and says it is recommended, and Enter accepts it. A question without `recommended` starts with nothing chosen and must be answered before the owner can send.',
-  'The owner pages through the questions, chooses an option on each and sends from a summary page. A narrow terminal asks in a dialog instead: question by question, the recommended option first and starred; a round of 2 to 10 questions that all have `recommended` first offers to accept every recommendation, listed above it, or to review one by one.',
+  'Ask the owner a whole round of decisions at once in a pane; one answer per question comes back.',
+  'Input: { title?: string, questions: [{ id: string, title: string, context?: string, options: [{ id: string, label: string, description?: string }], recommended?: string }] } with at least 1 question.',
+  'Ids are stable non-empty strings, unique among questions, and among options per question.',
+  'Each question has 2 to 6 options. `recommended` names one by id: the pane preselects it and says so, and Enter accepts it. Without it nothing starts chosen and sending needs an answer.',
+  '`context` is Markdown drawn under the title; `description` is plain text under its label: an example of what it gives, and its cost. Neither holds a control character but tab and newline; the dialog shows labels only.',
+  'The owner pages through the questions, chooses on each and sends from a summary. A narrow terminal asks in a dialog instead: question by question, the recommended option first and starred; 2 to 10 questions that all have `recommended` first offers to accept every recommendation, or to review one by one.',
   'Result: JSON text { "cancelled": boolean, "answers": [{ "id": questionId, "choice": optionId }] } with the answers in question order.',
-  '`cancelled` is true when the owner closed the pane or dismissed the dialog before finishing; `answers` then holds only the questions the owner answered.',
-  'An invalid round returns an error naming the field, such as `questions[0].options`. When the pane is unavailable the call returns an error: ask in prose instead.',
+  '`cancelled` is true when the owner closes the pane or dialog early; `answers` then holds those answered.',
+  'An invalid round returns an error naming the field, such as `questions[0].options`; with no pane it errors: ask in prose instead.',
   'One round can be open at a time.',
 ].join(' ')
 
-/** Rows the pane asks for: the taller of the tallest page of options and the summary, each with the focus line and the warning line it may carry. */
-const paneRows = (round: Round) => {
-  const mostOptions = Math.max(...round.questions.map(question => question.options.length))
+/** The rows a text takes wrapped at `WRAP_COLUMNS`: each of its lines at least one, none for an empty text. */
+const wrappedRows = (text: string | undefined) => (text === undefined || text === '' ? 0 : text.split('\n').reduce((rows, line) => rows + Math.max(1, Math.ceil(line.length / WRAP_COLUMNS)), 0))
 
-  return Math.max(mostOptions * OPTION_ROWS + (mostOptions - 1) * OPTION_GAP_ROWS + PAGE_CHROME_ROWS, round.questions.length + SUMMARY_CHROME_ROWS)
+/** Rows the page of a question takes: the chrome, the context with its blank row, and the options with the blank row between them and the wrapped rows of their descriptions. */
+const pageRows = (question: Question) => {
+  const context = question.context === undefined || question.context === '' ? 0 : CONTEXT_GAP_ROWS + wrappedRows(question.context)
+  const descriptions = question.options.reduce((rows: number, option: Option) => rows + wrappedRows(option.description), 0)
+
+  return question.options.length * OPTION_ROWS + (question.options.length - 1) * OPTION_GAP_ROWS + descriptions + context + PAGE_CHROME_ROWS
 }
+
+/** Rows the pane asks for: the taller of the tallest page and the summary, each with the focus line and the warning line it may carry. */
+const paneRows = (round: Round) => Math.max(...round.questions.map(pageRows), round.questions.length + SUMMARY_CHROME_ROWS)
 
 // Body columns the pane asks for. The engine docks the pane at most 45% of the terminal's columns, so the request needs no measure of the terminal.
 const PANE_COLUMNS = 120

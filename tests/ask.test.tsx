@@ -2300,3 +2300,207 @@ test('a round whose pane is left undrawn asks for the columns once and is answer
   expect(beneath.asks.length).toBeGreaterThan(0)
   expect(sentText(answered)).toContain('"cancelled":false')
 })
+
+/** The elements of a drawn tree in the order they are drawn, each as `[type, text]`, for the types asked for. */
+function drawnOrder(node: unknown, types: readonly string[]): Array<[string, string]> {
+  if (!isNode(node)) return []
+  const shownText = node.type === 'Markdown' ? String(node.props?.['text']) : textOf(node).replace(/\s+/g, ' ').trim()
+  const own: Array<[string, string]> = types.includes(String(node.type)) ? [[String(node.type), shownText]] : []
+
+  return [...own, ...(node.children ?? []).flatMap(child => drawnOrder(child, types))]
+}
+
+/** The nodes from the root down to the first one that matches, or undefined when nothing matches. */
+function pathTo(node: unknown, matches: (node: Node) => boolean): Node[] | undefined {
+  if (!isNode(node)) return undefined
+  if (matches(node)) return [node]
+  for (const child of node.children ?? []) {
+    const below = pathTo(child, matches)
+    if (below !== undefined) return [node, ...below]
+  }
+
+  return undefined
+}
+
+const CONTEXT = '## Why now\n\nThe **release** branch freezes on Friday.\n\n- Option one ships today\n- Option two ships Monday'
+const SHORT_DESCRIPTION = 'Ships to staging on every merge; costs one runner minute per push.'
+const LONG_DESCRIPTION = 'Runs the whole suite on every push and keeps the artifacts for a month. '.repeat(6).trim().slice(0, 400)
+
+const contextRound = (): Round => ({
+  questions: [
+    {
+      id: 'q1',
+      title: 'Which pipeline?',
+      context: CONTEXT,
+      options: [
+        { id: 'a', label: 'Nightly', description: SHORT_DESCRIPTION },
+        { id: 'b', label: 'Manual' },
+        { id: 'c', label: 'Every push', description: LONG_DESCRIPTION },
+      ],
+    },
+  ],
+})
+
+test('a page draws the title, then the context as markdown verbatim, then each option with its description under its label', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, contextRound())
+  await clock.settle()
+  const ui = await drawnAt($, 80)
+
+  const order = drawnOrder(await ui.drawn(), ['Text', 'Markdown', 'Button']).filter(([, text]) => text !== '')
+  const positionOf = (text: string) => order.findIndex(([, drawnText]) => drawnText.includes(text))
+  const markdownAt = order.findIndex(([type]) => type === 'Markdown')
+  expect(order[markdownAt]?.[1]).toBe(CONTEXT)
+  expect(positionOf('Which pipeline?')).toBeLessThan(markdownAt)
+  expect(markdownAt).toBeLessThan(positionOf('Nightly'))
+  expect(positionOf('Nightly')).toBeLessThan(positionOf(SHORT_DESCRIPTION))
+  expect(positionOf(SHORT_DESCRIPTION)).toBeLessThan(positionOf('Manual'))
+  expect(positionOf('Manual')).toBeLessThan(positionOf('Every push'))
+  expect(positionOf('Every push')).toBeLessThan(positionOf(LONG_DESCRIPTION))
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('the context and the descriptions are drawn in the default foreground, wrapped and never cut', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, contextRound())
+  await clock.settle()
+  const ui = await drawnAt($, 80)
+
+  expect(LONG_DESCRIPTION).toHaveLength(400)
+  const [context] = await ui.findAll({ type: 'Markdown' })
+  expect(context?.props['text']).toBe(CONTEXT)
+  expect(isMuted(context?.props ?? {})).toBe(false)
+  for (const description of [SHORT_DESCRIPTION, LONG_DESCRIPTION]) {
+    const [text] = await textsShowing(ui, description)
+    expect(text?.props['wrap']).toBe('wrap')
+    expect(text?.props['color']).toBeUndefined()
+    expect(isMuted(text?.props ?? {})).toBe(false)
+  }
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('a description starts past the spine and the mark of its option, and an option without one draws no extra row', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, contextRound())
+  await clock.settle()
+  const ui = await drawnAt($, 80)
+
+  const tree = await ui.drawn()
+  const [nightly] = await optionRowsOf(ui)
+  const labelColumn = Number(nightly?.props['gap'] ?? 0) + textOf(nightly?.children[0]).length + '● '.length
+  const path = pathTo(tree, node => node.type === 'Text' && node.props?.['wrap'] === 'wrap' && textOf(node).trim() === SHORT_DESCRIPTION) ?? []
+  const indent = path.reduce((sum, node) => sum + Number(node.props?.['marginLeft'] ?? node.props?.['paddingLeft'] ?? 0), 0)
+  expect(indent).toBeGreaterThanOrEqual(labelColumn)
+  expect(await optionLabels(ui)).toEqual(['○ Nightly', '○ Manual', '○ Every push'])
+  const rows = layoutRows(tree)
+  const manual = rows.findIndex(row => row.includes('Manual'))
+  expect(rows[manual - 1]).toBe('')
+  expect(rows[manual + 1]).toBe('')
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('a page of a question with neither a context nor a description draws no markdown and no extra row', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, { questions: [{ id: 'q1', title: 'Pick', options: twoOptions }] })
+  await clock.settle()
+  const ui = await drawnAt($, 80)
+
+  expect(await ui.findAll({ type: 'Markdown' })).toHaveLength(0)
+  const rows = layoutRows(await ui.drawn())
+  const at = rows.findIndex(row => row === 'Pick')
+  expect(rows.slice(at, at + 5)).toEqual(['Pick', '', '▌ ○ A', '', 'Text ○ B'])
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+test('an empty context and an empty description draw nothing', async ($, on) => {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  const answer = ask($, { questions: [{ id: 'q1', title: 'Pick', context: '', options: [{ id: 'a', label: 'A', description: '' }, { id: 'b', label: 'B' }] }] })
+  await clock.settle()
+  const ui = await drawnAt($, 80)
+
+  expect(await ui.findAll({ type: 'Markdown' })).toHaveLength(0)
+  expect((await ui.findAll({ type: 'Text' })).filter(text => text.props['wrap'] === 'wrap').map(text => text.text)).toEqual(['Pick'])
+  beneath.endBy('person')
+  await answer
+  await ui.unmount()
+})
+
+/** The rows each round's open asked for, the rounds asked one after another in one session, each ended before the next. */
+async function askedFor($: Engine, on: On, ...rounds: Round[]) {
+  const { beneath, clock } = await session(on, $, 'drawn')
+  for (const [index, round] of rounds.entries()) {
+    const answer = ask($, round, `toolu_${index}`)
+    await clock.settle()
+    beneath.endBy('person')
+    await answer
+  }
+
+  return rounds.map((_, index) => beneath.opens[index * 2]?.rows ?? 0)
+}
+
+/** The widest body the tests draw a page at. */
+const WIDEST_BODY = 80
+
+test('a round with empty new fields asks for the rows of its tallest page as a round without them', async ($, on) => {
+  const second = { id: 'q2', title: 'Pick again', options: twoOptions }
+  const [plain, empty] = await askedFor(
+    $,
+    on,
+    { questions: [{ id: 'q1', title: 'Pick', options: sixOptions }, second] },
+    { questions: [{ id: 'q1', title: 'Pick', context: '', options: sixOptions.map(option => ({ ...option, description: '' })) }, second] },
+  )
+
+  expect(empty).toBe(plain)
+})
+
+test('a three-line context and a 200-character description ask for at least their wrapped rows more', async ($, on) => {
+  const [bare, detailed] = await askedFor(
+    $,
+    on,
+    { questions: [{ id: 'q1', title: 'Pick', options: twoOptions }] },
+    { questions: [{ id: 'q1', title: 'Pick', context: 'one\ntwo\nthree', options: [{ id: 'a', label: 'A', description: 'x'.repeat(200) }, { id: 'b', label: 'B' }] }] },
+  )
+
+  expect((detailed ?? 0) - (bare ?? 0)).toBeGreaterThanOrEqual(3 + Math.ceil(200 / WIDEST_BODY))
+})
+
+test('a long one-line context and a description with newlines ask for their wrapped rows too', async ($, on) => {
+  const [bare, detailed] = await askedFor(
+    $,
+    on,
+    { questions: [{ id: 'q1', title: 'Pick', options: twoOptions }] },
+    { questions: [{ id: 'q1', title: 'Pick', context: 'y'.repeat(300), options: [{ id: 'a', label: 'A', description: 'first\nsecond\nthird' }, { id: 'b', label: 'B' }] }] },
+  )
+
+  expect((detailed ?? 0) - (bare ?? 0)).toBeGreaterThanOrEqual(Math.ceil(300 / WIDEST_BODY) + 3)
+})
+
+test('the tallest page decides the rows, not the sum of the pages', async ($, on) => {
+  const tall = { id: 'q1', title: 'Tall', context: 'a\nb\nc\nd\ne\nf\ng\nh\ni\nj', options: twoOptions }
+  const plain = { id: 'q2', title: 'Plain', options: twoOptions }
+  const [withPlain, withTallTwice, withoutTall] = await askedFor(
+    $,
+    on,
+    { questions: [tall, plain] },
+    { questions: [tall, { ...tall, id: 'q2' }] },
+    { questions: [{ ...plain, id: 'q1' }, plain] },
+  )
+
+  expect(withTallTwice).toBe(withPlain)
+  expect(withPlain ?? 0).toBeGreaterThanOrEqual((withoutTall ?? 0) + 10)
+})
+
+test('the summary still decides the rows when it is taller than every page', async ($, on) => {
+  const many = (extra: Record<string, unknown>) => Array.from({ length: 10 }, (_, index) => ({ id: `q${index}`, title: `Question ${index}`, options: twoOptions, ...(index === 0 ? extra : {}) }))
+  const [withContext, without] = await askedFor($, on, { questions: many({ context: 'one\ntwo' }) }, { questions: many({}) })
+
+  expect(withContext).toBe(without)
+})
