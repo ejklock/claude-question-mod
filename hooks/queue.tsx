@@ -1,9 +1,12 @@
 import { atom, read, update } from 'claude-code'
-import type { Hook, HookFailure, On } from 'claude-code'
+import type { ClientKeyEvent, Hook, HookFailure, On } from 'claude-code'
 
 import { MOST_OPEN, addQuestions, parseQueue, pick, queueSchema, queuedText, restoreQuestion, withoutQuestions } from '../core/queue'
 import type { ParsedQueue, Picked } from '../core/queue'
 import type { Question } from '../core/round'
+import type { PendingQueue } from '../types'
+import { ACCENT, focusHint, optionRow, shortcutLine } from './look'
+import { wrappedRows } from './scrollbar'
 
 type Host = Parameters<Hook<'ui.render'>>[0]
 
@@ -15,14 +18,16 @@ export const PENDING_PANE_ID = 'question-pending'
 const PANE_TITLE = 'Pending questions'
 // Body columns the pane asks for; the engine docks it at most 45% of the terminal's columns.
 const PANE_COLUMNS = 80
-// The rows of a question's title, and the blank row between one question and the next.
-const TITLE_ROWS = 1
-const QUESTION_GAP_ROWS = 1
-
-/** The accent spine drawn before the preselected option, and the blank of the same width before the others. */
-const SPINE = '▌'
-const NO_SPINE = ' '
-const ACCENT = 'suggestion'
+// Rows the drawing puts around the questions: the focus line, the header, and the blank row between the header, the questions and the shortcut line.
+const FOCUS_LINE_ROWS = 1
+const HEADER_ROWS = 1
+const BLOCK_GAP_ROWS = 1
+const SHORTCUT_ROWS = 1
+// The blank row between a question's title and its first option, and between one option and the next.
+const TITLE_GAP_ROWS = 1
+const OPTION_GAP_ROWS = 1
+// The blank rows between one question and the next: one more than between options, so the options of a question read as a group.
+const QUESTION_GAP_ROWS = OPTION_GAP_ROWS + 1
 
 /** What the tool is registered with: its name, what the model reads, and the schema its input is checked against. */
 export const queueTool = {
@@ -43,9 +48,13 @@ export const queueTool = {
 /** The queue of questions the model asked and the owner has not answered; empty while none is open. */
 const pendingQueue = atom({ plugin: 'question-round', key: 'queue' } as const, { questions: [] }, { shape: 'queue-1' })
 
-/** Rows the pane asks for: every question's title and options, with a blank row between questions. */
+/** Rows a question takes: its title wrapped at the pane's columns, a blank row, and its options with a blank row between them. */
+const questionRows = (question: Question) =>
+  Math.max(1, wrappedRows(question.title, PANE_COLUMNS)) + TITLE_GAP_ROWS + question.options.length + (question.options.length - 1) * OPTION_GAP_ROWS
+
+/** Rows the pane asks for: the focus line, the header, every question, a blank row between questions, and the shortcut line. */
 const paneRows = (questions: readonly Question[]) =>
-  questions.reduce((rows, question) => rows + TITLE_ROWS + question.options.length, 0) + Math.max(0, questions.length - 1) * QUESTION_GAP_ROWS
+  FOCUS_LINE_ROWS + HEADER_ROWS + 2 * BLOCK_GAP_ROWS + questions.reduce((rows, question) => rows + questionRows(question), 0) + Math.max(0, questions.length - 1) * QUESTION_GAP_ROWS + SHORTCUT_ROWS
 
 const openArgs = (questions: readonly Question[]) => ({ id: PENDING_PANE_ID, title: PANE_TITLE, rows: paneRows(questions), columns: PANE_COLUMNS }) as const
 
@@ -55,13 +64,114 @@ const outcome = (text: string) => ({ result: text, content: [{ type: 'text', tex
 /** The failure in its own words: what was thrown, else how the hook ran out of time. */
 const failureText = (error: HookFailure) => error.message ?? `${error.kind} after ${error.budget} ms`
 
+/** What a key does in the pending pane. */
+export type QueueAction = 'previous-option' | 'next-option' | 'accept'
+
+const KEY_ACTIONS: ReadonlyMap<string, QueueAction> = new Map([
+  ['up', 'previous-option'],
+  ['down', 'next-option'],
+  ['return', 'accept'],
+])
+
+/** The keys the pending pane takes, as `ui.key` names them. */
+export const QUEUE_KEYS: readonly string[] = [...KEY_ACTIONS.keys()]
+
+/**
+ * The action a key press stands for in the pending pane, with no modifier held.
+ *
+ * @param {ClientKeyEvent} event - The key as `ui.key` carries it, with the modifiers held.
+ * @returns {QueueAction | undefined} The action, or undefined for a key the pane leaves alone or one pressed with a modifier.
+ */
+export function queueKeyAction(event: ClientKeyEvent): QueueAction | undefined {
+  return event.ctrl === true || event.meta === true || event.shift === true ? undefined : KEY_ACTIONS.get(event.key)
+}
+
+const optionCount = (questions: readonly Question[]) => questions.reduce((count, question) => count + question.options.length, 0)
+
+/** The cursor position of the start option of the question at `index`, the last question when `index` is past it: the recommended option, else the first. */
+function startOf(questions: readonly Question[], index: number): number {
+  const at = Math.min(index, questions.length - 1)
+  const asked = questions[at]
+  if (asked === undefined) return 0
+  const before = optionCount(questions.slice(0, at))
+
+  return before + Math.max(0, asked.options.findIndex(option => option.id === asked.recommended))
+}
+
+/** The cursor read inside the options: a queue stored without one reads as the start of the first question, and one past either end as the nearest option. */
+function positionOf(questions: readonly Question[], cursor: number | undefined): number {
+  if (cursor === undefined) return startOf(questions, 0)
+
+  return Math.min(Math.max(0, optionCount(questions) - 1), Math.max(0, cursor))
+}
+
+/** The question and the option within it that the cursor stands on. */
+function locate(questions: readonly Question[], cursor: number | undefined): { question: number; option: number } | undefined {
+  let rest = positionOf(questions, cursor)
+  for (const [question, asked] of questions.entries()) {
+    if (rest < asked.options.length) return { question, option: rest }
+    rest -= asked.options.length
+  }
+
+  return undefined
+}
+
+/**
+ * Moves the cursor one option across all the open questions' options in order, from a question's last option to the next question's first and back, and stops at both ends.
+ *
+ * @param {readonly Question[]} questions - The open questions.
+ * @param {number | undefined} cursor - The stored cursor, which a queue stored before it lacks.
+ * @param {'previous' | 'next'} direction - Which way to move.
+ * @returns {number} The cursor's position among all the options.
+ */
+export function moveCursor(questions: readonly Question[], cursor: number | undefined, direction: 'previous' | 'next'): number {
+  const position = positionOf(questions, cursor)
+
+  return direction === 'next' ? Math.min(Math.max(0, optionCount(questions) - 1), position + 1) : Math.max(0, position - 1)
+}
+
+/**
+ * The option the cursor stands on.
+ *
+ * @param {readonly Question[]} questions - The open questions.
+ * @param {number | undefined} cursor - The stored cursor, read inside the options.
+ * @returns {{ id: string; choice: string } | undefined} The question's id and the option's id, or undefined when no question is open.
+ */
+export function underCursor(questions: readonly Question[], cursor: number | undefined): { id: string; choice: string } | undefined {
+  const at = locate(questions, cursor)
+  const asked = at === undefined ? undefined : questions[at.question]
+  const option = at === undefined ? undefined : asked?.options[at.option]
+
+  return asked === undefined || option === undefined ? undefined : { id: asked.id, choice: option.id }
+}
+
+/**
+ * Where the cursor rests once a question has left the queue.
+ *
+ * After the question under the cursor, it rests on the recommended option, else the first, of the question now at that place, the last question when none is. After another question, it stays on the option it was on, whose position shifts when an earlier question leaves.
+ *
+ * @param {readonly Question[]} questions - The open questions before the pick.
+ * @param {number | undefined} cursor - The stored cursor before the pick.
+ * @param {string} id - The id of the question picked on.
+ * @returns {number} The cursor's position among the options that remain.
+ */
+export function cursorAfterPick(questions: readonly Question[], cursor: number | undefined, id: string): number {
+  const kept = positionOf(questions, cursor)
+  const at = locate(questions, cursor)
+  const picked = questions.findIndex(asked => asked.id === id)
+  if (at === undefined || picked < 0) return kept
+  if (picked === at.question) return startOf(questions.filter(asked => asked.id !== id), at.question)
+
+  return picked < at.question ? kept - (questions[picked]?.options.length ?? 0) : kept
+}
+
 /** Adds the questions to the open ones in one step, so a second call sees the first one's questions. */
 async function enqueue($: Host, input: unknown): Promise<{ parsed: ParsedQueue; open: Question[] }> {
   let parsed: ParsedQueue | undefined
   const { questions } = await update($, pendingQueue, state => {
     parsed = parseQueue(input, state.questions)
 
-    return parsed.isValid ? { questions: addQuestions(state.questions, parsed.questions) } : state
+    return parsed.isValid ? { ...state, questions: addQuestions(state.questions, parsed.questions) } : state
   })
   if (parsed === undefined) throw new Error('the queue was not updated')
 
@@ -73,9 +183,13 @@ const messageOf = (error: unknown) => (error instanceof Error ? error.message : 
 /** Pushes the text into the running turn and says why it did not enter, if it did not: the engine's drop reason, or the rejection's message. */
 const refusalOf = ($: Host, text: string): Promise<string | undefined> => $.prompt.submit({ text, wait: false }).then(result => result.drop, messageOf)
 
-/** Puts the question of an answer that did not reach the model back in its place, tells the owner why, and draws the pane again. */
-async function giveBack($: Host, answered: Picked, reason: string): Promise<void> {
-  const { questions } = await update($, pendingQueue, state => ({ questions: restoreQuestion(state.questions, answered.question, answered.index) }))
+/** The stored queue for the open questions and the cursor: a queue with no open question stores no cursor, so the next question queued starts it at its initial position. */
+const queueOf = (questions: Question[], cursor: number | undefined): PendingQueue =>
+  questions.length === 0 || cursor === undefined ? { questions } : { questions, cursor }
+
+/** Puts the question of an answer that did not reach the model back in its place with the cursor the pick moved, tells the owner why, and draws the pane again. */
+async function giveBack($: Host, answered: Picked, reason: string, cursor: number | undefined): Promise<void> {
+  const { questions } = await update($, pendingQueue, state => queueOf(restoreQuestion(state.questions, answered.question, answered.index), cursor))
   await $.ui.toast(`the answer to ${answered.question.id} did not reach the model (${reason}); the question is back in the pane`)
   await $.ui.open(openArgs(questions))
 }
@@ -92,61 +206,92 @@ async function giveBack($: Host, answered: Picked, reason: string): Promise<void
  */
 async function answer($: Host, id: string, choice: string): Promise<void> {
   let picked: Picked | undefined
+  let before: number | undefined
   const { questions } = await update($, pendingQueue, state => {
     picked = pick(state.questions, id, choice)
+    before = state.cursor
 
-    return picked === undefined ? state : { questions: picked.open }
+    return picked === undefined ? state : queueOf(picked.open, cursorAfterPick(state.questions, state.cursor, id))
   })
   if (picked === undefined) return
   const answered = picked
   refusalOf($, answered.text)
-    .then(reason => (reason === undefined ? undefined : giveBack($, answered, reason)))
+    .then(reason => (reason === undefined ? undefined : giveBack($, answered, reason, before)))
     .catch(error => $.ui.toast(messageOf(error)))
   if (questions.length === 0) await $.ui.close({ id: PENDING_PANE_ID })
 }
 
-/** One option: the accent spine and `●` when it is the preselected one, `○` otherwise, and the word `recommended` after the recommended label. */
-function optionRow($: Host, elements: ReturnType<Host['ui']['resolve']>, question: Question, position: { question: number; option: number }) {
-  const { Box, Button, Text } = elements
-  const option = question.options[position.option]
-  const isRecommended = option?.id === question.recommended
+/**
+ * Does what a key stands for: the arrows move the cursor, Enter picks the option under it.
+ *
+ * @param {Host} $ - The hook's engine handle.
+ * @param {QueueAction} action - What the key stands for.
+ * @returns {Promise<void>} Settles once the cursor is written or the pick is answered.
+ */
+async function keyed($: Host, action: QueueAction): Promise<void> {
+  if (action === 'accept') {
+    const { questions, cursor } = await read($, pendingQueue)
+    const target = underCursor(questions, cursor)
+    if (target !== undefined) await answer($, target.id, target.choice)
 
-  return (
-    <Box key={`option-row-${position.option}`} gap={1}>
-      <Text {...(isRecommended ? { color: ACCENT } : {})}>{isRecommended ? SPINE : NO_SPINE}</Text>
-      <Button
-        key={`pick-${position.question}-${position.option}`}
-        plain
-        label={`${isRecommended ? '●' : '○'} ${option?.label ?? ''}`}
-        onPress={() => answer($, question.id, option?.id ?? '')}
-      />
-      {isRecommended && <Text italic>recommended</Text>}
-    </Box>
-  )
+    return
+  }
+  const direction = action === 'next-option' ? 'next' : 'previous'
+  await update($, pendingQueue, state => (state.questions.length === 0 ? state : { ...state, cursor: moveCursor(state.questions, state.cursor, direction) }))
 }
 
 /**
- * Draws the open questions in order, each with its options.
+ * Draws the open questions as one list in the style of the `ask` pane.
+ *
+ * The focus hint comes first while the pane lacks the keyboard; then the header, and each question with its title and its options a blank row apart, a blank row more between questions. The accent spine marks the option under the cursor, `●` the recommended option and `○` the others, with the word `recommended` after the recommended label. A shortcut line closes the list. The buttons of the question under the cursor carry the digits, so a digit picks that question's option and never another's; a click on any button picks the same way.
  *
  * @param {Host} $ - The hook's engine handle.
- * @param {Parameters<Hook<'ui.render'>>[1]} e - The render event of the pane.
- * @param {readonly Question[]} questions - The open questions.
+ * @param {Parameters<Hook<'ui.render'>>[1]} e - The render event of the pane, its props saying whether the pane has the keyboard.
+ * @param {PendingQueue} queue - The stored queue.
  * @returns The tree to draw in the pane.
  */
-function drawQueue($: Host, e: Parameters<Hook<'ui.render'>>[1], questions: readonly Question[]) {
+function drawQueue($: Host, e: Parameters<Hook<'ui.render'>>[1], queue: PendingQueue) {
   const elements = $.ui.resolve(e)
   const { Box, Text } = elements
+  const { questions } = queue
+  const at = locate(questions, queue.cursor)
+  const digits = questions[at?.question ?? 0]?.options.length ?? 0
 
   return (
-    <Box flexDirection="column" gap={QUESTION_GAP_ROWS}>
-      {questions.map((question, index) => (
-        <Box key={`question-${question.id}`} flexDirection="column">
-          <Text bold wrap="wrap">
-            {question.title}
+    <Box flexDirection="column">
+      {e.component !== 'Pane' || e.props.isFocused ? undefined : focusHint(Text)}
+      <Box flexDirection="column" gap={BLOCK_GAP_ROWS}>
+        <Box>
+          <Text bold color={ACCENT}>
+            Pending
           </Text>
-          {question.options.map((_, position) => optionRow($, elements, question, { question: index, option: position }))}
+          <Text> · </Text>
+          <Text>{`${questions.length} open`}</Text>
         </Box>
-      ))}
+        <Box flexDirection="column" gap={QUESTION_GAP_ROWS}>
+          {questions.map((question, index) => (
+            <Box key={`question-${question.id}`} flexDirection="column">
+              <Text bold wrap="wrap">
+                {question.title}
+              </Text>
+              <Box flexDirection="column" gap={OPTION_GAP_ROWS} marginTop={TITLE_GAP_ROWS}>
+                {question.options.map((option, place) =>
+                  optionRow(elements, {
+                    rowKey: `option-row-${place}`,
+                    buttonKey: `pick-${index}-${place}`,
+                    label: `${option.id === question.recommended ? '●' : '○'} ${option.label}`,
+                    isUnderCursor: index === at?.question && place === at.option,
+                    isRecommended: option.id === question.recommended,
+                    ...(index === at?.question ? { hotkey: String(place + 1) } : {}),
+                    onPress: () => answer($, question.id, option.id),
+                  }),
+                )}
+              </Box>
+            </Box>
+          ))}
+        </Box>
+        {shortcutLine(Text, [['↑↓', 'move'], [`1-${digits}`, 'pick'], ['Enter', 'pick']])}
+      </Box>
     </Box>
   )
 }
@@ -159,10 +304,19 @@ function drawQueue($: Host, e: Parameters<Hook<'ui.render'>>[1], questions: read
 export function registerQueue(on: On): void {
   on('ui.render', { component: 'Pane', requestId: PENDING_PANE_ID }, async ($, e, next) => {
     if (e.surface !== 'terminal') return next(e)
-    const { questions } = await read($, pendingQueue)
-    if (questions.length === 0) return next(e)
+    const stored = await read($, pendingQueue)
+    if (stored.questions.length === 0) return next(e)
 
-    return drawQueue($, e, questions)
+    return drawQueue($, e, stored)
+  })
+
+  on('ui.key', { component: 'Pane', requestId: PENDING_PANE_ID, key: QUEUE_KEYS }, ($, e, next) => {
+    const action = queueKeyAction(e)
+    if (action === undefined) return next(e)
+    // The key waits for this hook at most 50 ms, so the write goes on after the key is taken.
+    keyed($, action).catch(error => $.ui.toast(messageOf(error)))
+
+    return {}
   })
 
   on('tool.run', { tool: TOOL }, async ($, e) => {
@@ -171,7 +325,7 @@ export function registerQueue(on: On): void {
     try {
       if ((await $.session.surfaces()).includes('terminal')) await $.ui.open(openArgs(open))
     } catch (error) {
-      await update($, pendingQueue, state => ({ questions: withoutQuestions(state.questions, parsed.questions) }))
+      await update($, pendingQueue, state => queueOf(withoutQuestions(state.questions, parsed.questions), state.cursor))
       throw error
     }
 

@@ -24,8 +24,12 @@ export type PendingRound = {
   isSending?: true
 }
 
-/** The questions the model queued that the owner has not answered, in the order they were queued. */
-export type PendingQueue = { questions: StoredQuestion[] }
+/** The questions the model queued that the owner has not answered, in the order they were queued, and where the cursor stands among all their options. */
+export type PendingQueue = {
+  questions: StoredQuestion[]
+  /** The option under the cursor, counted across every open question's options in order; absent while no question is open and in a queue stored before the cursor, which then stands on the first question's start option. */
+  cursor?: number
+}
 
 declare module 'claude-code' {
   interface PluginState {

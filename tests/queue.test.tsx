@@ -1,8 +1,9 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { On, PaneCloseInput, PaneOpenArgs, PromptSubmitInput, RegisteredToolSpec, RenderSurface } from 'claude-code'
+import type { ClientKeyEvent, On, PaneCloseInput, PaneOpenArgs, PromptSubmitInput, RegisteredToolSpec, RenderSurface } from 'claude-code'
 
 import { parseQueue } from '../core/queue'
+import { QUEUE_KEYS, cursorAfterPick, moveCursor, queueKeyAction, underCursor } from '../hooks/queue'
 
 const PLUGIN = 'question-round'
 const ASK_PANE_ID = 'question-round'
@@ -122,8 +123,9 @@ const drawn = ($: Engine) => $.ui.mount(pane(PENDING_PANE_ID))
 
 type Drawn = Awaited<ReturnType<typeof drawn>>
 
-/** The question titles the pane lists, in order: the bold text. */
-const titlesOf = async (ui: Drawn) => (await ui.findAll({ type: 'Text' })).filter(text => text.props['bold'] === true).map(text => text.text)
+/** The question titles the pane lists, in order: the bold text, which is neither the header's (in a color) nor the focus hint's (inverse). */
+const titlesOf = async (ui: Drawn) =>
+  (await ui.findAll({ type: 'Text' })).filter(text => text.props['bold'] === true && text.props['color'] === undefined && text.props['inverse'] === undefined).map(text => text.text)
 
 const labelsOf = async (ui: Drawn) => (await ui.findAll({ type: 'Button' })).map(button => String(button.props['label']))
 
@@ -444,4 +446,511 @@ test('an input that is not an object is refused naming the root', () => {
 
     expect(parsed, String(input)).toMatchObject({ isValid: false, field: 'queue' })
   }
+})
+
+const FOCUS_HINT = 'Click here or press ctrl+x tab to answer'
+const STORED = { plugin: PLUGIN, key: 'queue' } as const
+
+/** One question with options labelled by the question's id, so a row says which question it belongs to. */
+const named = (id: string, extra: object = {}) => ({
+  id,
+  title: `Title ${id}`,
+  options: [{ id: 'a', label: `${id}-a` }, { id: 'b', label: `${id}-b` }],
+  ...extra,
+})
+
+/** A question of three options, `a` to `c`, labelled by the question's id. */
+const triple = (id: string) => ({ id, title: `Title ${id}`, options: ['a', 'b', 'c'].map(each => ({ id: each, label: `${id}-${each}` })) })
+
+/** Draws the pending pane as the engine does while the person has, or has not, given it the keyboard. */
+const drawnWithKeys = ($: Engine, isFocused: boolean) => $.ui.mount({ ...pane(PENDING_PANE_ID), props: { ...pane(PENDING_PANE_ID).props, isFocused } })
+
+type Node = { type?: string; props?: Record<string, unknown>; children?: unknown[] }
+
+const isNode = (value: unknown): value is Node => typeof value === 'object' && value !== null
+
+/** Every string an element shows, descendants included; a Button shows its label. */
+const textOf = (node: unknown): string => {
+  if (typeof node === 'string') return node
+  if (!isNode(node)) return ''
+  const label = node.type === 'Button' && typeof node.props?.['label'] === 'string' ? [node.props['label']] : []
+
+  return [...label, ...(node.children ?? []).map(textOf)].join(' ')
+}
+
+const blank = (count: unknown) => Array.from({ length: Number(count ?? 0) }, () => '')
+
+/** The rows a drawn tree takes, one string per row and an empty one for a blank row: a text or a button is one row, a column stacks its children with its gap between them, a row is as tall as its tallest child, a margin adds blank rows. */
+function rowsOfTree(node: unknown): string[] {
+  if (typeof node === 'string') return [node]
+  if (!isNode(node)) return []
+  if (node.type !== 'Box') return [textOf(node).replace(/\s+/g, ' ').trim()]
+  const props = node.props ?? {}
+  const children = (node.children ?? []).map(rowsOfTree).filter(rows => rows.length > 0)
+  const inside =
+    props['flexDirection'] === 'column'
+      ? children.flatMap((rows, at) => [...(at > 0 ? blank(props['gap']) : []), ...rows])
+      : Array.from({ length: Math.max(0, ...children.map(rows => rows.length)) }, (_, row) => children.map(rows => rows[row] ?? '').filter(text => text !== '').join(' '))
+
+  return [...blank(props['marginTop']), ...inside, ...blank(props['marginBottom'])]
+}
+
+const rowsDrawn = async (ui: Drawn) => rowsOfTree(await ui.drawn())
+
+/** The option rows that carry the spine, as they read. */
+const spineRows = async (ui: Drawn) => (await rowsDrawn(ui)).filter(row => row.startsWith('▌'))
+
+/** The hotkey of each Button, in the order the buttons are drawn. */
+const hotkeysOf = async (ui: Drawn) => (await ui.findAll({ type: 'Button' })).map(button => button.props['hotkey'])
+
+/** Presses the button that shows the label. */
+async function pressLabelled(ui: Drawn, label: string) {
+  const button = (await ui.findAll({ type: 'Button' })).find(each => String(each.props['label']).endsWith(` ${label}`))
+  await ui.press({ key: button?.key ?? '' })
+}
+
+/**
+ * What a reload or an older version left in the store: the queue's cursor as given, or none.
+ *
+ * Reads show it from `arm()` until the mod first writes, so the queue is built by `queue` calls first.
+ */
+function storedCursor(on: On, cursor: number | undefined) {
+  let isArmed = false
+  on('state.get', STORED, async (_, e, next) => {
+    const result = await next(e)
+    const held = result.value?.value as { shape: string; value: Record<string, unknown> } | undefined
+    if (!isArmed || result.value === undefined || held === undefined) return result
+    const { cursor: _dropped, ...rest } = held.value
+
+    return { value: { ...result.value, value: { ...held, value: cursor === undefined ? rest : { ...rest, cursor } } } }
+  })
+  on('state.set', STORED, (_, e, next) => {
+    isArmed = false
+
+    return next(e)
+  })
+
+  return { arm: () => void (isArmed = true) }
+}
+
+/** Queues the questions in a session whose store shows the cursor from then on, and draws the pane with the keyboard. */
+async function queuedWithCursor($: Engine, on: On, cursor: number | undefined, queued: object[]) {
+  const stored = storedCursor(on, cursor)
+  const started = await session(on, $)
+  await queue($, { questions: queued })
+  await started.clock.settle()
+  stored.arm()
+
+  return { ...started, ui: await drawnWithKeys($, true) }
+}
+
+test('the pending pane draws a header, bold titles, one spine on the recommended option, the marks, and recommended in italic after that option only', async ($, on) => {
+  const { clock } = await session(on, $)
+  await queue($, { questions: [named('first', { recommended: 'b' }), named('second')] })
+  await clock.settle()
+  const ui = await drawnWithKeys($, true)
+
+  const texts = await ui.findAll({ type: 'Text' })
+  const header = texts.find(text => text.text === 'Pending')
+  expect(header?.props['bold']).toBe(true)
+  expect(header?.props['color']).toBe('suggestion')
+  expect(texts.find(text => text.text === '2 open')?.props['color']).toBeUndefined()
+  expect(await titlesOf(ui)).toEqual(['Title first', 'Title second'])
+  expect(await spineRows(ui)).toEqual(['▌ ● first-b recommended'])
+  expect(await labelsOf(ui)).toEqual(['○ first-a', '● first-b', '○ second-a', '○ second-b'])
+  const spines = texts.filter(text => text.text === '▌')
+  expect(spines).toHaveLength(1)
+  expect(spines[0]?.props['color']).toBe('suggestion')
+  const recommended = texts.filter(text => text.text === 'recommended')
+  expect(recommended).toHaveLength(1)
+  expect(recommended[0]?.props['italic']).toBe(true)
+  await ui.unmount()
+})
+
+test('questions with no recommended option put the spine on the first option', async ($, on) => {
+  const { clock } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second')] })
+  await clock.settle()
+  const ui = await drawnWithKeys($, true)
+
+  expect(await spineRows(ui)).toEqual(['▌ ○ first-a'])
+  await ui.unmount()
+})
+
+test('the focus hint is the first line while the pane lacks the keyboard, in bold inverse, and is gone once it has it', async ($, on) => {
+  const { clock } = await session(on, $)
+  await queue($, { questions: [named('only')] })
+  await clock.settle()
+
+  const lacking = await drawnWithKeys($, false)
+  const first = (await lacking.findAll({ type: 'Text' }))[0]
+  expect(first?.text).toBe(FOCUS_HINT)
+  expect(first?.props['bold']).toBe(true)
+  expect(first?.props['inverse']).toBe(true)
+  expect((await rowsDrawn(lacking))[0]).toBe(FOCUS_HINT)
+  await lacking.unmount()
+
+  const holding = await drawnWithKeys($, true)
+  expect((await rowsDrawn(holding)).join('\n')).not.toContain(FOCUS_HINT)
+  expect((await holding.findAll({ type: 'Text' }))[0]?.text).toBe('Pending')
+  await holding.unmount()
+})
+
+test('the header row reads Pending, a dot and the open count, with Pending bold in the accent and the count in the default foreground', async ($, on) => {
+  const { clock } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second')] })
+  await clock.settle()
+  const ui = await drawnWithKeys($, true)
+
+  const texts = await ui.findAll({ type: 'Text' })
+  expect((await rowsDrawn(ui))[0]).toBe('Pending · 2 open')
+  expect(texts.find(text => text.text === 'Pending')?.props).toMatchObject({ bold: true, color: 'suggestion' })
+  expect(texts.find(text => text.text === '2 open')?.props['color']).toBeUndefined()
+  expect(texts.find(text => text.text === '2 open')?.props['bold']).toBeUndefined()
+  await ui.unmount()
+})
+
+test('the shortcut line reads the moves, the digits of the question under the cursor, and Enter', async ($, on) => {
+  const { ui } = await queuedWithCursor($, on, undefined, [named('two'), triple('three')])
+
+  expect((await rowsDrawn(ui)).at(-1)).toBe('↑↓ move · 1-2 pick · Enter pick')
+  await ui.unmount()
+})
+
+test('the shortcut line counts the digits of the question the cursor has moved to', async ($, on) => {
+  const { ui } = await queuedWithCursor($, on, 2, [named('two'), triple('three')])
+
+  expect((await rowsDrawn(ui)).at(-1)).toBe('↑↓ move · 1-3 pick · Enter pick')
+  await ui.unmount()
+})
+
+test('the arrows and Enter are the keys the pane takes, and a modifier or any other key is left alone', () => {
+  const key = (name: string, modifiers: object = {}) => queueKeyAction({ key: name, ...modifiers } as ClientKeyEvent)
+
+  expect(key('up')).toBe('previous-option')
+  expect(key('down')).toBe('next-option')
+  expect(key('return')).toBe('accept')
+  expect(key('left')).toBeUndefined()
+  expect(key('x')).toBeUndefined()
+  expect(key('down', { ctrl: true })).toBeUndefined()
+  expect(key('return', { shift: true })).toBeUndefined()
+  expect([...QUEUE_KEYS].sort()).toEqual(['down', 'return', 'up'])
+})
+
+test('the cursor moves option by option, crosses from a question last option to the next question first option and back, and stops at both ends', () => {
+  const open = [named('first'), named('second')]
+  const at = (cursor: number) => underCursor(open, cursor)
+
+  expect(at(moveCursor(open, 0, 'previous'))).toEqual({ id: 'first', choice: 'a' })
+  expect(at(moveCursor(open, 0, 'next'))).toEqual({ id: 'first', choice: 'b' })
+  expect(at(moveCursor(open, 1, 'next'))).toEqual({ id: 'second', choice: 'a' })
+  expect(at(moveCursor(open, 2, 'previous'))).toEqual({ id: 'first', choice: 'b' })
+  expect(at(moveCursor(open, 3, 'next'))).toEqual({ id: 'second', choice: 'b' })
+  expect(at(moveCursor(open, 3, 'previous'))).toEqual({ id: 'second', choice: 'a' })
+})
+
+test('a cursor that is stored past the last option, below the first or not at all reads inside the options', () => {
+  const open = [named('first', { recommended: 'b' }), named('second')]
+
+  expect(underCursor(open, 99)).toEqual({ id: 'second', choice: 'b' })
+  expect(underCursor(open, -4)).toEqual({ id: 'first', choice: 'a' })
+  expect(underCursor(open, undefined)).toEqual({ id: 'first', choice: 'b' })
+  expect(underCursor(open, moveCursor(open, 99, 'previous'))).toEqual({ id: 'second', choice: 'a' })
+  expect(underCursor([], 5)).toBeUndefined()
+})
+
+test('the cursor after a pick of the question under it rests on the recommended option, else the first, of the question now at that place', () => {
+  const open = [named('first'), named('middle'), named('last', { recommended: 'b' })]
+  const afterMiddle = cursorAfterPick(open, 2, 'middle')
+  expect(underCursor(open.filter(each => each.id !== 'middle'), afterMiddle)).toEqual({ id: 'last', choice: 'b' })
+
+  const plain = [named('first'), named('middle'), named('last')]
+  expect(underCursor(plain.filter(each => each.id !== 'middle'), cursorAfterPick(plain, 3, 'middle'))).toEqual({ id: 'last', choice: 'a' })
+})
+
+test('the cursor after a pick of the last question rests on the new last question, and on the start of an empty queue', () => {
+  const open = [named('first'), named('middle', { recommended: 'b' }), named('last')]
+
+  expect(underCursor(open.slice(0, 2), cursorAfterPick(open, 5, 'last'))).toEqual({ id: 'middle', choice: 'b' })
+  expect(cursorAfterPick([named('only')], 1, 'only')).toBe(0)
+})
+
+test('the cursor after a pick of another question stays on the option it was on', () => {
+  const open = [named('first'), named('middle'), named('last')]
+
+  expect(underCursor(open.slice(1), cursorAfterPick(open, 5, 'first'))).toEqual({ id: 'last', choice: 'b' })
+  expect(underCursor(open.slice(0, 2), cursorAfterPick(open, 1, 'last'))).toEqual({ id: 'first', choice: 'b' })
+  expect(cursorAfterPick(open, 2, 'unknown')).toBe(2)
+})
+
+test('the option the cursor names is the one a click pushes, and its question leaves', async ($, on) => {
+  const { ui, seen, clock } = await queuedWithCursor($, on, 3, [named('first'), named('second')])
+  const target = underCursor([named('first'), named('second')], 3)
+
+  await pressLabelled(ui, `${target?.id}-${target?.choice}`)
+  await clock.settle()
+
+  expect(seen.prompts.map(prompt => prompt.text)).toEqual([pushed(target?.id ?? '', target?.choice ?? '')])
+  expect(seen.prompts.map(prompt => prompt.text)).toEqual([pushed('second', 'b')])
+  expect(await titlesOf(ui)).toEqual(['Title first'])
+  await ui.unmount()
+})
+
+test('only the buttons of the question under the cursor carry a digit, so a digit picks that question and never another', async ($, on) => {
+  const { ui, seen, clock } = await queuedWithCursor($, on, 4, [named('first'), named('second'), triple('third')])
+
+  expect(await hotkeysOf(ui)).toEqual([undefined, undefined, undefined, undefined, '1', '2', '3'])
+  const digitTwo = (await ui.findAll({ type: 'Button' })).find(button => button.props['hotkey'] === '2')
+  await ui.press({ key: digitTwo?.key ?? '' })
+  await clock.settle()
+
+  expect(seen.prompts.map(prompt => prompt.text)).toEqual([pushed('third', 'b')])
+  await ui.unmount()
+})
+
+test('the digits follow the cursor: the first question carries them while the cursor is on it', async ($, on) => {
+  const { ui } = await queuedWithCursor($, on, undefined, [named('first'), named('second'), triple('third')])
+
+  expect(await hotkeysOf(ui)).toEqual(['1', '2', undefined, undefined, undefined, undefined, undefined])
+  await ui.unmount()
+})
+
+test('a digit past the options of the question under the cursor has no button to press', async ($, on) => {
+  const { ui } = await queuedWithCursor($, on, undefined, [named('first'), triple('third')])
+
+  expect((await hotkeysOf(ui)).filter(hotkey => hotkey !== undefined)).toEqual(['1', '2'])
+  await ui.unmount()
+})
+
+test('after a click on the middle of three questions under the cursor the cursor is on the recommended option of the question now at that place', async ($, on) => {
+  const { ui, clock } = await queuedWithCursor($, on, 2, [named('first'), named('middle'), named('last', { recommended: 'b' })])
+  await pressLabelled(ui, 'middle-a')
+  await clock.settle()
+
+  expect(await titlesOf(ui)).toEqual(['Title first', 'Title last'])
+  expect(await spineRows(ui)).toEqual(['▌ ● last-b recommended'])
+  await ui.unmount()
+})
+
+test('after a click on the middle of three questions under the cursor the cursor is on the first option of the question now at that place when it recommends none', async ($, on) => {
+  const { ui, clock } = await queuedWithCursor($, on, 3, [named('first'), named('middle'), named('last')])
+  await pressLabelled(ui, 'middle-b')
+  await clock.settle()
+
+  expect(await spineRows(ui)).toEqual(['▌ ○ last-a'])
+  await ui.unmount()
+})
+
+test('after the last question under the cursor is picked the cursor is on the new last question', async ($, on) => {
+  const { ui, clock } = await queuedWithCursor($, on, 5, [named('first'), named('middle', { recommended: 'b' }), named('last')])
+  await pressLabelled(ui, 'last-b')
+  await clock.settle()
+
+  expect(await titlesOf(ui)).toEqual(['Title first', 'Title middle'])
+  expect(await spineRows(ui)).toEqual(['▌ ● middle-b recommended'])
+  await ui.unmount()
+})
+
+test('a click on an earlier question than the cursor leaves the cursor on the same option of the same question', async ($, on) => {
+  const { ui, clock } = await queuedWithCursor($, on, 5, [named('first'), named('middle'), named('last')])
+  await pressLabelled(ui, 'first-a')
+  await clock.settle()
+
+  expect(await titlesOf(ui)).toEqual(['Title middle', 'Title last'])
+  expect(await spineRows(ui)).toEqual(['▌ ○ last-b'])
+  await ui.unmount()
+})
+
+test('a click on a later question than the cursor leaves the cursor where it was', async ($, on) => {
+  const { ui, clock } = await queuedWithCursor($, on, 1, [named('first'), named('middle'), named('last')])
+  await pressLabelled(ui, 'last-a')
+  await clock.settle()
+
+  expect(await spineRows(ui)).toEqual(['▌ ○ first-b'])
+  await ui.unmount()
+})
+
+/** What the mod writes to the store, in order: the value of each `state.set`. */
+function writesOf(on: On) {
+  const written: unknown[] = []
+  on('state.set', STORED, (_, e, next) => {
+    written.push((e as { value?: unknown }).value)
+
+    return next(e)
+  })
+
+  return written
+}
+
+/** Queues one question, answers it from the pane, lets the pane close, and queues the next questions. */
+async function answeredThenQueued($: Engine, on: On, next: object[]) {
+  const started = await session(on, $)
+  await queue($, { questions: [named('old')] })
+  await started.clock.settle()
+  const first = await drawnWithKeys($, true)
+  await pressLabelled(first, 'old-a')
+  await started.clock.settle()
+  await first.unmount()
+  await queue($, { questions: next }, 'toolu_next')
+  await started.clock.settle()
+
+  return { ...started, ui: await drawnWithKeys($, true) }
+}
+
+test('a question queued after the queue emptied starts the cursor on its recommended option, and the pick under the cursor is it', async ($, on) => {
+  const { ui, seen, clock } = await answeredThenQueued($, on, [named('fresh', { recommended: 'b' })])
+
+  expect(await spineRows(ui)).toEqual(['▌ ● fresh-b recommended'])
+  await pressLabelled(ui, 'fresh-b')
+  await clock.settle()
+
+  expect(seen.prompts.map(prompt => prompt.text)).toEqual([pushed('old', 'a'), pushed('fresh', 'b')])
+  await ui.unmount()
+})
+
+test('a question queued after the queue emptied starts the cursor on its first option when it recommends none', async ($, on) => {
+  const { ui } = await answeredThenQueued($, on, [named('fresh')])
+
+  expect(await spineRows(ui)).toEqual(['▌ ○ fresh-a'])
+  await ui.unmount()
+})
+
+test('a pick of the last open question leaves the stored queue without a cursor, and a pick that leaves questions open keeps one', async ($, on) => {
+  const written = writesOf(on)
+  const { clock } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second')] })
+  await clock.settle()
+  const ui = await drawnWithKeys($, true)
+
+  await pressLabelled(ui, 'first-a')
+  await clock.settle()
+  const afterFirst = written.at(-1) as { value: { cursor?: number } }
+  await pressLabelled(ui, 'second-a')
+  await clock.settle()
+  const afterLast = written.at(-1) as { value: { questions: unknown[] } }
+
+  expect(afterFirst.value).toHaveProperty('cursor')
+  expect(afterLast.value.questions).toEqual([])
+  expect(afterLast.value).not.toHaveProperty('cursor')
+  await ui.unmount()
+})
+
+test('the only question given back by a refused push comes back with the cursor on its recommended option', async ($, on) => {
+  const { ui, seen, clock } = await queuedWithCursor($, on, undefined, [named('only', { recommended: 'b' })])
+  seen.refuse.submit = { drop: 'busy' }
+
+  await pressLabelled(ui, 'only-a')
+  await clock.settle()
+
+  expect(await spineRows(ui)).toEqual(['▌ ● only-b recommended'])
+  await ui.unmount()
+})
+
+test('the only question given back by a refused push comes back with the cursor on its first option when it recommends none', async ($, on) => {
+  const { ui, seen, clock } = await queuedWithCursor($, on, undefined, [named('only')])
+  seen.refuse.submit = { drop: 'busy' }
+
+  await pressLabelled(ui, 'only-b')
+  await clock.settle()
+
+  expect(await spineRows(ui)).toEqual(['▌ ○ only-a'])
+  await ui.unmount()
+})
+
+test('a refused push after a click on an earlier question than the cursor leaves the cursor on the same option of the same question', async ($, on) => {
+  const { ui, seen, clock } = await queuedWithCursor($, on, 3, [named('first'), named('second')])
+  seen.refuse.submit = { drop: 'busy' }
+
+  await pressLabelled(ui, 'first-a')
+  await clock.settle()
+
+  expect(await titlesOf(ui)).toEqual(['Title first', 'Title second'])
+  expect(await spineRows(ui)).toEqual(['▌ ○ second-b'])
+  await ui.unmount()
+})
+
+test('a refused push after a click on a later question than the cursor leaves the cursor where it was', async ($, on) => {
+  const { ui, seen, clock } = await queuedWithCursor($, on, 1, [named('first'), named('second')])
+  seen.refuse.submit = { drop: 'busy' }
+
+  await pressLabelled(ui, 'second-a')
+  await clock.settle()
+
+  expect(await spineRows(ui)).toEqual(['▌ ○ first-b'])
+  await ui.unmount()
+})
+
+test('a refused push after a click on the cursor question puts the cursor back on the option it was on', async ($, on) => {
+  const { ui, seen, clock } = await queuedWithCursor($, on, 3, [named('first'), named('second', { recommended: 'a' }), named('third')])
+  seen.refuse.submit = { drop: 'busy' }
+
+  await pressLabelled(ui, 'second-a')
+  await clock.settle()
+
+  expect(await spineRows(ui)).toEqual(['▌ ○ second-b'])
+  await ui.unmount()
+})
+
+test('a refused push after the pick under the cursor puts the cursor back on that option', async ($, on) => {
+  const { ui, seen, clock } = await queuedWithCursor($, on, 5, [named('first'), named('second'), named('third')])
+  const target = underCursor([named('first'), named('second'), named('third')], 5)
+  seen.refuse.submit = { drop: 'busy' }
+
+  await pressLabelled(ui, `${target?.id}-${target?.choice}`)
+  await clock.settle()
+
+  expect(await spineRows(ui)).toEqual(['▌ ○ third-b'])
+  await ui.unmount()
+})
+
+test('a stored cursor past the last option is drawn on the last option without throwing', async ($, on) => {
+  const { ui } = await queuedWithCursor($, on, 99, [named('first'), named('second')])
+
+  expect(await spineRows(ui)).toEqual(['▌ ○ second-b'])
+  await ui.unmount()
+})
+
+test('a queue stored without a cursor draws the cursor on the first question recommended option', async ($, on) => {
+  const { ui } = await queuedWithCursor($, on, undefined, [named('first', { recommended: 'b' }), named('second')])
+
+  expect(await spineRows(ui)).toEqual(['▌ ● first-b recommended'])
+  await ui.unmount()
+})
+
+/** The rows the open asked for, and the rows of the tree the pane drew, for questions queued while the pane lacks the keyboard. */
+async function askedAndDrawn($: Engine, on: On, queued: object[]) {
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: queued })
+  await clock.settle()
+  const ui = await drawnWithKeys($, false)
+  const drawnRows = (await rowsDrawn(ui)).length
+  await ui.unmount()
+
+  return { asked: seen.opens.at(-1)?.rows ?? 0, drawnRows }
+}
+
+const withOptions = (id: string, count: number, extra: object = {}) =>
+  question(id, { options: Array.from({ length: count }, (_, index) => ({ id: `o${index}`, label: `Option ${index}` })), ...extra })
+
+test('the rows the open asks for are the rows drawn, for one question of two options', async ($, on) => {
+  const { asked, drawnRows } = await askedAndDrawn($, on, [withOptions('only', 2)])
+
+  // hint, header, blank, title, blank, two options with a blank between, blank, shortcut line
+  expect(drawnRows).toBe(1 + 1 + 1 + 1 + 1 + 3 + 1 + 1)
+  expect(asked).toBe(drawnRows)
+})
+
+test('the rows the open asks for are the rows drawn, for three questions of six options', async ($, on) => {
+  const { asked, drawnRows } = await askedAndDrawn($, on, [withOptions('a', 6), withOptions('b', 6), withOptions('c', 6)])
+
+  // hint, header, blank, three questions of title, blank and eleven option rows with two blank rows between them, blank, shortcut line
+  expect(drawnRows).toBe(1 + 1 + 1 + 3 * (1 + 1 + 11) + 2 * 2 + 1 + 1)
+  expect(asked).toBe(drawnRows)
+})
+
+test('a title that wraps at the pane columns asks for the rows it wraps to', async ($, on) => {
+  const { asked, drawnRows } = await askedAndDrawn($, on, [withOptions('only', 2, { title: 'w'.repeat(170) })])
+
+  // 170 characters in 80 columns take 3 rows, where the drawn tree holds the title as one
+  expect(asked).toBe(drawnRows + 2)
 })
