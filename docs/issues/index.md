@@ -3,9 +3,9 @@
 ## Open
 
 * [0001 — The walking skeleton returns the answers a pane collects for a round of titled options, with the plugin gates green in CI](0001-the-walking-skeleton-returns-the-answers-a-pane-collects-for-a-round-of-titled-options-with-the-plugin-gates-green-in-ci.md) - open
-* [0002 — Each page shows the question's Markdown context and each option's example and consequence](0002-each-page-shows-the-question-s-markdown-context-and-each-option-s-example-and-consequence.md) - open
+* [0002 — Each page shows the question's Markdown context and each option's description](0002-each-page-shows-the-question-s-markdown-context-and-each-option-s-description.md) - open
 * [0003 — The owner adds a note, answers other, skips a question or closes the round keeping the partial answers](0003-the-owner-adds-a-note-answers-other-skips-a-question-or-closes-the-round-keeping-the-partial-answers.md) - open
-* [0004 — A question shows a PNG the model names by path, drawn from its bytes](0004-a-question-shows-a-png-the-model-names-by-path-drawn-from-its-bytes.md) - open
+* [0004 — A question or an option shows a PNG the model names by path, drawn from its bytes](0004-a-question-or-an-option-shows-a-png-the-model-names-by-path-drawn-from-its-bytes.md) - open
 * [0005 — A question shows a Mermaid diagram drawn as a Unicode card](0005-a-question-shows-a-mermaid-diagram-drawn-as-a-unicode-card.md) - open
 * [0006 — Release 0.1.0 of the Claude Code mod with a README, media and a marketplace entry](0006-release-0-1-0-of-the-claude-code-mod-with-a-readme-media-and-a-marketplace-entry.md) - open
 * [0007 — A pi extension serves the same ask tool from the shared core](0007-a-pi-extension-serves-the-same-ask-tool-from-the-shared-core.md) - open
