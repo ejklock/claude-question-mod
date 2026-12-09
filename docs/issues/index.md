@@ -11,3 +11,4 @@
 * [0007 — A pi extension serves the same ask tool from the shared core](0007-a-pi-extension-serves-the-same-ask-tool-from-the-shared-core.md) - open
 * [0008 — The pane draws a round in one column with an accent spine, theme colors, progress and a review page](0008-the-pane-draws-a-round-in-one-column-with-an-accent-spine-theme-colors-progress-and-a-review-page.md) - open
 * [0009 — The model queues questions in a pending pane without waiting, and each answer reaches it as it is given](0009-the-model-queues-questions-in-a-pending-pane-without-waiting-and-each-answer-reaches-it-as-it-is-given.md) - open
+* [0010 — A narrow terminal answers the round in the pane opened with /question, and the native dialog goes](0010-a-narrow-terminal-answers-the-round-in-the-pane-opened-with-question-and-the-native-dialog-goes.md) - open

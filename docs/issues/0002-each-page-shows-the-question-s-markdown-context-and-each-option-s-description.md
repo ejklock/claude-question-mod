@@ -30,7 +30,7 @@ Each page shows the whole question: Markdown context, and under each option its 
 - The description is drawn in the default foreground, indented under its label, never dimmed: issue 0008's owner rule keeps content text out of `subtle` and `dimColor` for legibility. The context is drawn with the engine's `Markdown` element, not dimmed either.
 - The pane asks for rows counting each context and description wrapped at an assumed body width; a page taller than the room it gets scrolls in the pane body.
 - 2026-12-09, owner: the pending pane (`queue`) draws the same context, descriptions and images as the `ask` page, in a slice after the pending-list slice of issue 0009 (another session's work), agreed with that session. Not taken: titles only with Enter opening the whole question in the `ask` pane; `queue` refusing the fields.
-- The narrow-terminal native dialog keeps showing labels only: `$.ui.ask` takes labels and nothing more (`hooks/dialog.tsx:153`).
+- A narrow terminal reaches the context and descriptions through the pane opened with `/question` (issue 0010); the native dialog, which takes labels only, goes.
 
 ### Plan
 
