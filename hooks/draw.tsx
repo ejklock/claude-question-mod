@@ -3,6 +3,7 @@ import type { Elements } from 'claude-code'
 import { acceptedAnswers, givenAnswers, selectedChoice } from '../core/round'
 import type { Answer, Question } from '../core/round'
 import type { PendingRound } from '../types'
+import { ACCENT, OPTION_ROW_GAP, SPINE, optionRow, shortcutLine } from './look'
 
 type Terminal = Elements['terminal']
 
@@ -24,14 +25,6 @@ export type Drawing = {
   cursor: number
 }
 
-/** The theme keys the pane colors text with: the accent, an answer given and an answer missing; no key is the terminal's default foreground. */
-type Tone = 'suggestion' | 'success' | 'warning' | undefined
-
-const ACCENT = 'suggestion'
-
-/** The color prop of a tone, and no prop at all for the default foreground. */
-const colored = (tone: Tone) => (tone === undefined ? {} : { color: tone })
-
 /** The width of the progress bar in the header, so a long round title wraps in the room that is left. */
 const PROGRESS_COLUMNS = 24
 /** Cells between the header's parts and between a summary row's parts. */
@@ -44,15 +37,10 @@ const FOOTER_GAP_ROWS = 1
 const TITLE_GAP_ROWS = 1
 /** Blank rows between the question title and its context. */
 const CONTEXT_GAP_ROWS = 1
-/** Cells between the spine, the button and the word `recommended` of an option row. */
-const OPTION_ROW_GAP = 1
 /** The cells of the mark before an option label, `●` or `○`, and the space after it. */
 const MARK_CELLS = 2
 /** The cells the summary gives each question's title before its answer. */
 const SUMMARY_TITLE_COLUMNS = 24
-/** The accent spine drawn before the option under the cursor, and the blank of the same width before the others. */
-const SPINE = '▌'
-const NO_SPINE = ' '
 /** The cells a description is indented by, so it starts under the label: past the spine, the gap and the mark. */
 const DESCRIPTION_INDENT = SPINE.length + OPTION_ROW_GAP + MARK_CELLS
 
@@ -120,21 +108,6 @@ function optionLabel(question: Question, given: readonly Answer[], index: number
   return `${isSelected ? '●' : '○'} ${option?.label ?? ''}`
 }
 
-/** One line of shortcuts, each key in the accent and its word in the default foreground, the pairs apart by a dot. */
-function shortcutLine(Text: Drawing['elements']['Text'], shortcuts: ReadonlyArray<readonly [key: string, word: string]>) {
-  return (
-    <Text>
-      {shortcuts.flatMap(([key, word], index) => [
-        ...(index > 0 ? [' · '] : []),
-        <Text key={key} color={ACCENT}>
-          {key}
-        </Text>,
-        ` ${word}`,
-      ])}
-    </Text>
-  )
-}
-
 function header({ elements: { Box, Progress, Text }, pending }: Drawing) {
   const { round, given } = pending
   const answered = givenAnswers(round, given).length
@@ -155,28 +128,27 @@ function header({ elements: { Box, Progress, Text }, pending }: Drawing) {
 }
 
 /** One option: the spine in the accent when it is the one under the cursor, then its button marked `●` when chosen, then the word `recommended` after the recommended label. */
-function optionRow({ elements: { Box, Button, Text }, pending, presses, cursor }: Drawing, question: Question, index: number) {
-  const option = question.options[index]
-  const isUnderCursor = index === cursor
-
-  return (
-    <Box key={`option-row-${index}`} gap={OPTION_ROW_GAP}>
-      <Text {...colored(isUnderCursor ? ACCENT : undefined)}>{isUnderCursor ? SPINE : NO_SPINE}</Text>
-      <Button key={`option-${index}`} plain hotkey={String(index + 1)} label={optionLabel(question, pending.given, index)} onPress={() => presses.choose(index)} />
-      {option?.id === question.recommended && <Text italic>recommended</Text>}
-    </Box>
-  )
+function askOptionRow({ elements, pending, presses, cursor }: Drawing, question: Question, index: number) {
+  return optionRow(elements, {
+    rowKey: `option-row-${index}`,
+    buttonKey: `option-${index}`,
+    label: optionLabel(question, pending.given, index),
+    isUnderCursor: index === cursor,
+    isRecommended: question.options[index]?.id === question.recommended,
+    hotkey: String(index + 1),
+    onPress: () => presses.choose(index),
+  })
 }
 
 /** One option as the row of its button, with its description wrapped under the label when it has one. */
 function optionBlock(drawing: Drawing, question: Question, index: number) {
   const { Box, Text } = drawing.elements
   const description = question.options[index]?.description
-  if (description === undefined || description === '') return optionRow(drawing, question, index)
+  if (description === undefined || description === '') return askOptionRow(drawing, question, index)
 
   return (
     <Box key={`option-block-${index}`} flexDirection="column">
-      {optionRow(drawing, question, index)}
+      {askOptionRow(drawing, question, index)}
       <Box marginLeft={DESCRIPTION_INDENT}>
         <Text wrap="wrap">{description}</Text>
       </Box>

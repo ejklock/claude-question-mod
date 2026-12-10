@@ -6,6 +6,7 @@ import type { Answer, Question, Round } from '../core/round'
 import type { PendingRound } from '../types'
 import { drawPage, drawSummary } from './draw'
 import type { Presses } from './draw'
+import { focusHint } from './look'
 import { pageRows, summaryRows, withScrollbar, wrapAt } from './scrollbar'
 
 type Host = Parameters<Hook<'ui.render'>>[0]
@@ -235,8 +236,6 @@ export async function waitingRound($: Host): Promise<PendingRound | undefined> {
   return current !== undefined && inFlight.has(current.callId) ? current : undefined
 }
 
-const FOCUS_HINT = 'Click here or press ctrl+x tab to answer'
-
 /** The rows the engine last counted in the tree of the page it drew, and which page that was. */
 let counted: { page: string; rows: number } | undefined
 
@@ -278,15 +277,9 @@ function drawRound($: Host, e: Parameters<Hook<'ui.render'>>[1], pending: Pendin
     send: () => act($, current => step(current, 'accept')),
   }
   const drawing = { elements, pending, presses, cursor: question === undefined ? 0 : cursorIndex(pending, question) }
-  const focusHint = e.component !== 'Pane' || e.props.isFocused ? undefined : (
-    <Text bold inverse>
-      {FOCUS_HINT}
-    </Text>
-  )
-
   const page = (
     <Box flexDirection="column">
-      {focusHint}
+      {e.component !== 'Pane' || e.props.isFocused ? undefined : focusHint(Text)}
       {question === undefined ? drawSummary(drawing) : drawPage(drawing, question)}
     </Box>
   )

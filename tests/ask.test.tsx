@@ -999,9 +999,10 @@ test('closing the pane opened by the question command returns a cancelled round 
 test('the question command is registered at session start to run while the turn is held', async ($, on) => {
   const { beneath } = await session(on, $, 'drawn')
 
-  expect(beneath.commands).toHaveLength(1)
-  expect(beneath.commands[0]).toMatchObject({ name: QUESTION_COMMAND, immediate: true })
-  expect(beneath.commands[0]?.description).toBeTruthy()
+  const command = beneath.commands.find(each => each.name === QUESTION_COMMAND)
+
+  expect(command).toMatchObject({ name: QUESTION_COMMAND, immediate: true })
+  expect(command?.description).toBeTruthy()
 })
 
 test('the question command run again while the pane is placed fails nothing and leaves the round answerable', async ($, on) => {

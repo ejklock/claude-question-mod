@@ -57,7 +57,7 @@ export const OPENING_WRAP: Wrap = { context: 60, description: 60 }
 export const wrapAt = (bodyColumns: number): Wrap => ({ context: Math.max(1, bodyColumns - BAR_COLUMNS), description: Math.max(1, bodyColumns - BAR_COLUMNS - DESCRIPTION_INDENT_COLUMNS) })
 
 /** The rows a text takes wrapped at `columns`: each of its lines at least one, none for an empty text. */
-const wrappedRows = (text: string | undefined, columns: number) => (text === undefined || text === '' ? 0 : text.split('\n').reduce((rows, line) => rows + Math.max(1, Math.ceil(line.length / columns)), 0))
+export const wrappedRows = (text: string | undefined, columns: number) => (text === undefined || text === '' ? 0 : text.split('\n').reduce((rows, line) => rows + Math.max(1, Math.ceil(line.length / columns)), 0))
 
 /**
  * Rows the page of a question takes: the chrome, the context with its blank row, and the options with the blank row between them and the wrapped rows of their descriptions.
