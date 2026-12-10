@@ -1,6 +1,6 @@
 {
   "name": "claude-question-mod",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A question tool whose pane shows a whole round of decisions and returns one answer per question.",
   "private": true,
   "type": "module",
