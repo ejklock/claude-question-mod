@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { ClientKeyEvent, Hook, HookFailure, On } from 'claude-code'
+import type { ClientKeyEvent, Hook, HookFailure, On, UiOpenResult } from 'claude-code'
 
 import { MOST_OPEN, addQuestions, answerTyped, dismiss, keptQueue, parsePending, parseQueue, pendingSchema, pendingText, pick, queueSchema, queuedText, recordAnswer, restoreQuestion, unrecordAnswer, withoutQuestions } from '../core/queue'
 import type { Answered, ParsedPending, ParsedQueue, Picked, QueuedQuestion } from '../core/queue'
@@ -12,6 +12,14 @@ type Host = Parameters<Hook<'ui.render'>>[0]
 
 const TOOL = 'mcp__question-round__queue'
 const PENDING_TOOL = 'mcp__question-round__pending'
+
+// The command that opens the pending pane, named in the status line.
+const PENDING_COMMAND = 'pending'
+const OPENED = 'the pending pane is open'
+const OPENED_UNPLACED = 'the pending pane will show once a terminal is attached'
+const ALREADY_SHOWN = 'the pending pane is already open'
+const NO_PENDING_QUESTIONS = 'no questions are pending'
+const ROUND_IS_OPEN = 'a question round is open; the pending questions wait for its end'
 // The name `next.origin` carries on a write the engine raises.
 const ENGINE = 'engine'
 
@@ -95,18 +103,72 @@ const openArgs = (questions: readonly QueuedQuestion[]) => ({ id: PENDING_PANE_I
  * @param {Host} $ - The hook's engine handle.
  * @returns {Promise<PendingQueue>} The queue, with whatever breaks those rules left out.
  */
-const readQueue = async ($: Host): Promise<PendingQueue> => keptQueue(await read($, pendingQueue))
+async function readQueue($: Host): Promise<PendingQueue> {
+  return keptQueue(await read($, pendingQueue))
+}
+
+// Whether this module pinned the count of open questions as the status line; a reload of the plugin forgets it, so a write that takes the last question out clears the line without it.
+let isCountShown = false
+
+/** Clears the status line of the count of open questions. */
+function clearCount($: Host): void {
+  isCountShown = false
+  $.ui.status(undefined)
+}
 
 /**
- * Writes the queue and keeps it with the conversation, so a resumed conversation brings it back.
+ * Pins the count of open questions as the status line, or clears the line when none is open and the count is pinned, or the questions were open just before. While an `ask` round is held the round owns the line, so the count is left unwritten and the round's end writes it.
  *
- * The last write decides whether the value comes back, so every write of the queue goes through here.
+ * A write that takes the last question out clears the line whatever this module recorded, since a reload of the plugin forgets the record while the engine may keep the line.
+ *
+ * A failure to read the round is told to the owner, never thrown, so it cannot fail the write of the queue that came first.
+ *
+ * @param {Host} $ - The hook's engine handle.
+ * @param {number} count - How many questions are open.
+ * @param {boolean} wereOpen - Whether questions were open before the write that led here.
+ * @returns {Promise<void>} Settles once the line is written, or left to the round.
+ */
+async function showCount($: Host, count: number, wereOpen = false): Promise<void> {
+  try {
+    if ((await waitingRound($)) !== undefined) return
+    if (count === 0) {
+      if (isCountShown || wereOpen) clearCount($)
+
+      return
+    }
+    isCountShown = true
+    $.ui.status(`${count} pending question${count === 1 ? '' : 's'} · /${PENDING_COMMAND}`)
+  } catch (error) {
+    await $.ui.toast(messageOf(error))
+  }
+}
+
+/**
+ * Writes the queue and keeps it with the conversation, so a resumed conversation brings it back; a write that changes how many questions are open writes the status line too.
+ *
+ * The last write decides whether the value comes back, and the line follows the count, so every write of the queue goes through here.
  *
  * @param {Host} $ - The hook's engine handle.
  * @param {(value: PendingQueue) => PendingQueue} change - Builds the queue to store from the one stored.
  * @returns {Promise<PendingQueue>} The queue stored.
  */
-const writeQueue = ($: Host, change: (value: PendingQueue) => PendingQueue): Promise<PendingQueue> => update($, pendingQueue, value => change(keptQueue(value)), { lasts: 'transcript' })
+async function writeQueue($: Host, change: (value: PendingQueue) => PendingQueue): Promise<PendingQueue> {
+  let before = 0
+  const stored = await update(
+    $,
+    pendingQueue,
+    value => {
+      const kept = keptQueue(value)
+      before = kept.questions.length
+
+      return change(kept)
+    },
+    { lasts: 'transcript' },
+  )
+  if (stored.questions.length !== before) await showCount($, stored.questions.length, before > 0)
+
+  return stored
+}
 
 // A plugin tool's result must be text, a list or nothing: the engine refuses an object (seen live in 2.1.335).
 const outcome = (text: string) => ({ result: text, content: [{ type: 'text', text }] }) as const
@@ -351,16 +413,29 @@ let focused: string | undefined
 export const isAnswerKey = (element: string | undefined): boolean => element?.startsWith(answerKey('')) === true
 
 /**
- * Opens the pending pane for the open questions, unless an `ask` round is held: the round's end opens it again. A pane that was not standing starts with its ring on nothing, so the recorded element is cleared then.
+ * Opens the pending pane for the open questions. A pane that was not standing starts with its ring on nothing, so the recorded element is cleared then.
  *
  * @param {Host} $ - The hook's engine handle.
  * @param {readonly QueuedQuestion[]} questions - The open questions the pane lists.
- * @returns {Promise<void>} Settles once the pane is open, or at once while a round is held.
+ * @returns {Promise<UiOpenResult>} What the engine answered to the open.
  */
-async function openPane($: Host, questions: readonly QueuedQuestion[]): Promise<void> {
-  if ((await waitingRound($)) !== undefined) return
+async function placePane($: Host, questions: readonly QueuedQuestion[]): Promise<UiOpenResult> {
   if (!(await $.ui.panes()).some(each => each.id === PENDING_PANE_ID)) focused = undefined
-  await $.ui.open(openArgs(questions))
+
+  return $.ui.open(openArgs(questions))
+}
+
+/**
+ * Opens the pending pane for the open questions, unless an `ask` round is held: the round's end opens it again.
+ *
+ * @param {Host} $ - The hook's engine handle.
+ * @param {readonly QueuedQuestion[]} questions - The open questions the pane lists.
+ * @returns {Promise<UiOpenResult | undefined>} What the engine answered to the open, or undefined at once while a round is held.
+ */
+async function openPane($: Host, questions: readonly QueuedQuestion[]): Promise<UiOpenResult | undefined> {
+  if ((await waitingRound($)) !== undefined) return undefined
+
+  return placePane($, questions)
 }
 
 /**
@@ -517,7 +592,7 @@ async function runPending($: Host, input: unknown) {
 /**
  * Closes the pending pane when one stands, for an `ask` round that is about to open its own pane. The questions stay queued, and the round's end opens the pane again.
  *
- * A pane that fails to close is told to the owner, never thrown, so it cannot fail the round.
+ * The round owns the status line meanwhile, so the count of open questions is cleared when any is open; the round's end writes it again. A pane that fails to close is told to the owner, never thrown, so it cannot fail the round.
  *
  * @param {Host} $ - The hook's engine handle.
  * @returns {Promise<void>} Settles once the pane is closed, or the failure is told.
@@ -525,6 +600,11 @@ async function runPending($: Host, input: unknown) {
 export async function closePaneForRound($: Host): Promise<void> {
   try {
     if ((await $.ui.panes()).some(each => each.id === PENDING_PANE_ID)) await closePane($)
+  } catch (error) {
+    await $.ui.toast(messageOf(error))
+  }
+  try {
+    if ((await readQueue($)).questions.length > 0) clearCount($)
   } catch (error) {
     await $.ui.toast(messageOf(error))
   }
@@ -541,6 +621,7 @@ export async function closePaneForRound($: Host): Promise<void> {
  */
 async function closePaneAfter($: Host, reason: string): Promise<void> {
   if (reason !== 'clear') return
+  clearCount($)
   try {
     if ((await $.ui.panes()).some(each => each.id === PENDING_PANE_ID)) await closePane($)
   } catch (error) {
@@ -549,7 +630,7 @@ async function closePaneAfter($: Host, reason: string): Promise<void> {
 }
 
 /**
- * Brings the pending pane in step with the stored queue: opens it, unfocused and without waiting, for open questions on a terminal when it is not there, and closes it when no question is open.
+ * Brings the pending pane in step with the stored queue: opens it, unfocused and without waiting, for open questions on a terminal when it is not there, and closes it when no question is open. The status line follows the count, so one left from an earlier conversation is cleared when none is open.
  *
  * It runs on every `session.start`, which carries no sign of a resume, so it may close a pane left standing with nothing to list; the hook on the kept queue's own write runs it too, which covers a queue that comes back after the session started. The pane outlasts a conversation that starts empty, so it can stand with nothing to list; a kept queue that comes back needs it drawn again. A pane already there draws from the stored queue and is left as it is; while an `ask` round is held the pane is not opened, and the round's end runs this again. A failure is told to the owner, never thrown, so it cannot hold up the session.
  *
@@ -559,6 +640,7 @@ async function closePaneAfter($: Host, reason: string): Promise<void> {
 export async function restorePane($: Host): Promise<void> {
   try {
     const { questions } = await readQueue($)
+    await showCount($, questions.length)
     const isStanding = (await $.ui.panes()).some(each => each.id === PENDING_PANE_ID)
     if (questions.length === 0) {
       if (isStanding) await closePane($)
@@ -569,6 +651,23 @@ export async function restorePane($: Host): Promise<void> {
   } catch (error) {
     await $.ui.toast(messageOf(error))
   }
+}
+
+/**
+ * Opens the pending pane for the owner who typed its command: the engine draws a pane the person asked for at any width.
+ *
+ * Nothing is opened while an `ask` round is held, which has the pane's place until it ends, or when no question is open, or when the pane is already drawn.
+ *
+ * @param {Host} $ - The hook's engine handle.
+ * @returns {Promise<string>} What the command says.
+ */
+export async function openPendingPane($: Host): Promise<string> {
+  if ((await waitingRound($)) !== undefined) return ROUND_IS_OPEN
+  const { questions } = await readQueue($)
+  if (questions.length === 0) return NO_PENDING_QUESTIONS
+  if ((await $.ui.panes()).some(each => each.id === PENDING_PANE_ID && each.isPlaced)) return ALREADY_SHOWN
+
+  return (await placePane($, questions)).isPlaced ? OPENED : OPENED_UNPLACED
 }
 
 /** Records the element the pane's focus ring moved onto, once the move has landed. */

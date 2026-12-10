@@ -4,7 +4,7 @@ import { acceptedAnswers, givenAnswers, parseRound, resultText, roundSchema } fr
 import type { Round, RoundResult } from '../core/round'
 import type { PendingRound } from '../types'
 import { PANE_ID, claimRound, registerPane, takeRound, waitingRound } from './pane'
-import { closePaneForRound, pendingTool, queueTool, registerQueue, restorePane } from './queue'
+import { closePaneForRound, openPendingPane, pendingTool, queueTool, registerQueue, restorePane } from './queue'
 import { pageRows, summaryRows } from './scrollbar'
 
 type Host = Parameters<Hook<'ui.render'>>[0]
@@ -15,6 +15,8 @@ const ALREADY_OPEN = 'a question round is already open; wait for its answer befo
 const DEFAULT_TITLE = 'Questions'
 const QUESTION_COMMAND = 'question'
 const COMMAND_DESCRIPTION = 'Open the pane of the question round that waits for your answer'
+const PENDING_COMMAND = 'pending'
+const PENDING_COMMAND_DESCRIPTION = 'Open the pane that lists the questions waiting for your answer'
 const WAITING_STATUS = `A question round is waiting: type /${QUESTION_COMMAND} to answer it`
 const NO_ROUND_WAITING = 'no question round is waiting to be answered'
 const ALREADY_SHOWN = 'the question pane is already open'
@@ -182,12 +184,15 @@ export const register: Register = on => {
     await $.tool.register({ ...queueTool, isDeferred: false })
     await $.tool.register({ ...pendingTool, isDeferred: false })
     await $.command.register({ name: QUESTION_COMMAND, description: COMMAND_DESCRIPTION, immediate: true })
+    await $.command.register({ name: PENDING_COMMAND, description: PENDING_COMMAND_DESCRIPTION, immediate: true })
     await restorePane($)
 
     return next(e)
   })
 
   on('command.run', { command: QUESTION_COMMAND }, async $ => ({ text: await openWaitingPane($) })).catch((_, __, next) => ({ text: `the question pane did not open: ${failureText(next.error)}` }))
+
+  on('command.run', { command: PENDING_COMMAND }, async $ => ({ text: await openPendingPane($) })).catch((_, __, next) => ({ text: `the pending pane did not open: ${failureText(next.error)}` }))
 
   on('tool.run', { tool: TOOL }, async ($, e, next) => {
     const callId = e.tool_use_id

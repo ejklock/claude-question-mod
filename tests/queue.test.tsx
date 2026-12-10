@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { ClientKeyEvent, On, PaneCloseInput, PaneOpenArgs, PromptSubmitInput, RegisteredToolSpec, RenderSurface } from 'claude-code'
+import type { ClientKeyEvent, CommandSpec, On, PaneCloseInput, PaneOpenArgs, PromptSubmitInput, RegisteredToolSpec, RenderSurface } from 'claude-code'
 
 import { answerTyped, dismiss, dismissalText, keptQueue, parsePending, parseQueue, pendingText, pick, recordAnswer, restoreQuestion, unrecordAnswer } from '../core/queue'
 import { NO_SPINE } from '../hooks/look'
@@ -31,7 +31,7 @@ const pane = (requestId: string) =>
   }) as const
 
 /** What the engine beneath refuses, set by a test before the step it should fail: an open that rejects, a prompt it drops or one it rejects. */
-type Refusals = { open?: string; close?: string; submit?: { drop: string } | { reject: string }; undrawn?: true }
+type Refusals = { open?: string; close?: string; submit?: { drop: string } | { reject: string }; undrawn?: true; unplaced?: true; undrawnPane?: string }
 
 type Seen = {
   refuse: Refusals
@@ -40,6 +40,9 @@ type Seen = {
   toasts: string[]
   prompts: PromptSubmitInput[]
   tools: RegisteredToolSpec[]
+  commands: CommandSpec[]
+  /** What the mod pinned as its status line, in order; `undefined` is the line cleared. */
+  statuses: Array<string | undefined>
   /** Every open and close of a pane in the order they came, as `open <id>` and `close <id>`. */
   panes: string[]
   /** Closes a pane as the person does: no call of the mod, only the end of the wait on it. */
@@ -64,26 +67,39 @@ function serveSession(on: On, seen: Seen, surfaces: readonly RenderSurface[]) {
 
     return { value: { tool: `mcp__${PLUGIN}__${e.name}` } }
   })
-  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('command.register', (_, e) => {
+    seen.commands.push(e)
+
+    return { value: { command: e.name } }
+  })
+  // What the engine prints for a command no hook serves.
+  on('command.run', () => ({ text: 'no hook served the command' }))
   on('session.surfaces', () => ({ value: surfaces }))
   on('ui.toast', (_, e) => {
     seen.toasts.push(e.text)
 
     return { value: undefined }
   })
-  on('ui.status', () => ({ value: undefined }))
+  on('ui.status', (_, e) => {
+    seen.statuses.push(e.text)
+
+    return { value: undefined }
+  })
 }
 
 /** The pane the engine beneath serves: it lists, opens and closes them, and notes each call. */
 function servePanes(on: On, seen: Seen, held: Held) {
   // While the engine leaves the pane of a round undrawn (a terminal below the width an unasked pane is drawn at), the pending pane is still drawn.
   const isDrawn = (id: string) => seen.refuse.undrawn === undefined || id === PENDING_PANE_ID
-  on('ui.panes', () => ({ value: [...held.ids].map(id => ({ id, title: 'Pane', isShown: isDrawn(id), isFocused: false, isPlaced: isDrawn(id) })) }))
+  // A pane listed undrawn is one an open the person did not ask for left below the width it is drawn at; the open the person asks for places it.
+  const isListedDrawn = (id: string) => seen.refuse.undrawnPane !== id && isDrawn(id)
+  on('ui.panes', () => ({ value: [...held.ids].map(id => ({ id, title: 'Pane', isShown: isListedDrawn(id), isFocused: false, isPlaced: isListedDrawn(id) })) }))
   on('ui.open', (_, e) => {
     seen.opens.push(e)
     seen.panes.push(`open ${e.id}`)
     if (seen.refuse.open !== undefined) throw new Error(seen.refuse.open)
     held.ids.add(e.id)
+    if (seen.refuse.unplaced !== undefined) return { value: { isPlaced: false, reason: 'no surface is attached' } }
     if (!isDrawn(e.id)) return { value: { isPlaced: false, reason: 'unasked below the width a pane is drawn at' } }
     if (e.wait === undefined) return { value: { isPlaced: true } }
 
@@ -116,7 +132,7 @@ function servePrompts(on: On, seen: Seen) {
 /** The engine beneath the mod: it places every pane, ends a wait when its pane closes, and notes the prompts the mod submits without running a turn. */
 function standIn(on: On, surfaces: readonly RenderSurface[] = ['terminal']): Seen {
   const held: Held = { ids: new Set(), waiting: new Map() }
-  const seen: Seen = { refuse: {}, opens: [], closes: [], toasts: [], prompts: [], tools: [], panes: [], closeByPerson: id => shut(held, id) }
+  const seen: Seen = { refuse: {}, opens: [], closes: [], toasts: [], prompts: [], tools: [], commands: [], statuses: [], panes: [], closeByPerson: id => shut(held, id) }
   serveSession(on, seen, surfaces)
   servePanes(on, seen, held)
   servePrompts(on, seen)
@@ -1670,6 +1686,7 @@ test('a session that starts with no open question closes the pending pane that i
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 
   expect(seen.closes.map(each => each.id)).toEqual([PENDING_PANE_ID])
+  expect(lineOf(seen)).toBeUndefined()
 })
 
 test('a session that starts with no open question and no pending pane closes nothing', async ($, on) => {
@@ -2396,4 +2413,346 @@ test('an ask round whose release of the round fails still opens the pending pane
   expect(pendingOpens(seen)).toHaveLength(opened + 1)
   expect(pendingOpens(seen).at(-1)).toMatchObject({ id: PENDING_PANE_ID, rows: TWO_QUESTIONS_ROWS })
   await ui.unmount()
+})
+
+const PENDING_COMMAND = 'pending'
+const QUESTION_COMMAND = 'question'
+const ONE_PENDING = '1 pending question · /pending'
+const TWO_PENDING = '2 pending questions · /pending'
+const THREE_PENDING = '3 pending questions · /pending'
+const PENDING_OPENED = 'the pending pane is open'
+const PENDING_ALREADY_SHOWN = 'the pending pane is already open'
+const NO_PENDING_QUESTIONS = 'no questions are pending'
+const ROUND_IS_OPEN = 'a question round is open; the pending questions wait for its end'
+
+/** The status line as it stands: the last thing the mod pinned, `undefined` when it cleared the line or pinned nothing. */
+const lineOf = (seen: Seen) => seen.statuses.at(-1)
+
+test('the status line counts one open question in the singular', async ($, on) => {
+  const { seen } = await session(on, $)
+
+  await queue($, { questions: [named('first')] })
+
+  expect(lineOf(seen)).toBe(ONE_PENDING)
+  expect(seen.statuses).toHaveLength(1)
+})
+
+test('the status line counts three open questions in the plural', async ($, on) => {
+  const { seen } = await session(on, $)
+
+  await queue($, { questions: [named('first'), named('second'), named('third')] })
+
+  expect(lineOf(seen)).toBe(THREE_PENDING)
+})
+
+test('a queue call that is refused leaves the status line as it was', async ($, on) => {
+  const { seen } = await session(on, $)
+  await queue($, { questions: [named('first')] })
+  const written = seen.statuses.length
+
+  await queue($, { questions: [named('first')] }, 'toolu_again')
+
+  expect(seen.statuses).toHaveLength(written)
+})
+
+test('a pick lowers the count on the status line', async ($, on) => {
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second'), named('third')] })
+  const ui = await drawnWithKeys($, true)
+
+  await pressLabelled(ui, 'first-a')
+  await clock.settle()
+
+  expect(lineOf(seen)).toBe(TWO_PENDING)
+  await ui.unmount()
+})
+
+test('a dismissal lowers the count on the status line', async ($, on) => {
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second'), named('third')] })
+  const ui = await drawnWithKeys($, true)
+
+  await pressDismiss(ui, 1)
+  await clock.settle()
+
+  expect(lineOf(seen)).toBe(TWO_PENDING)
+  await ui.unmount()
+})
+
+test('a typed answer lowers the count on the status line', async ($, on) => {
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [typed('free'), named('second'), named('third')] })
+  const ui = await drawnWithKeys($, true)
+
+  await submitTyped(ui, 0, 'my text')
+  await clock.settle()
+
+  expect(lineOf(seen)).toBe(TWO_PENDING)
+  await ui.unmount()
+})
+
+test('a withdraw lowers the count on the status line', async ($, on) => {
+  const { seen } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second'), named('third')] })
+
+  await pending($, { withdraw: ['second'] })
+
+  expect(lineOf(seen)).toBe(TWO_PENDING)
+})
+
+test('the last question answered clears the status line', async ($, on) => {
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('only')] })
+  const ui = await drawnWithKeys($, true)
+
+  await pressLabelled(ui, 'only-a')
+  await clock.settle()
+
+  expect(seen.statuses).toEqual([ONE_PENDING, undefined])
+  await ui.unmount()
+})
+
+test('a question given back after a refused push raises the count on the status line again', async ($, on) => {
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second')] })
+  const ui = await drawnWithKeys($, true)
+  seen.refuse.submit = { drop: 'busy' }
+
+  await pressLabelled(ui, 'first-a')
+  await clock.settle()
+
+  expect(seen.statuses).toEqual([TWO_PENDING, ONE_PENDING, TWO_PENDING])
+  await ui.unmount()
+})
+
+test('a kept queue back at the start writes the status line with its count', async ($, on) => {
+  const { seen } = await startedOn($, on, KEPT_OPEN)
+
+  expect(lineOf(seen)).toBe(TWO_PENDING)
+})
+
+test('a kept queue with no open question at the start leaves no count on the status line', async ($, on) => {
+  const { seen } = await startedOn($, on, { questions: [], answered: [given('old', 'a')] })
+
+  expect(lineOf(seen)).toBeUndefined()
+  expect(seen.statuses.filter(line => line !== undefined)).toEqual([])
+})
+
+test('a session that starts with no open question clears the count a conversation before it left on the status line', async ($, on) => {
+  const store = keptStore(on)
+  const { seen } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second')] })
+  store.bring({ questions: [] })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  expect(seen.statuses).toEqual([TWO_PENDING, undefined])
+})
+
+test('a pending pane that is placed but not drawn is opened again by the pending command, which says it is open', async ($, on) => {
+  const { seen, clock } = await session(on, $)
+  seen.refuse.undrawnPane = PENDING_PANE_ID
+  await queue($, { questions: [named('first'), named('second')] })
+  await clock.settle()
+
+  const result = await typeCommand($, PENDING_COMMAND)
+
+  expect(result.text).toBe(PENDING_OPENED)
+  expect(pendingOpens(seen)).toHaveLength(2)
+})
+
+test('a pending pane still closes before an ask round when the queue cannot be read', async ($, on) => {
+  let isFailing = false
+  on('state.get', STORED, async (_, e, next) => {
+    if (isFailing) return { deny: 'the store is down' }
+
+    return next(e)
+  })
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('first')] })
+  await clock.settle()
+  isFailing = true
+
+  const answer = ask($, { questions: [question('asked', { recommended: 'b' })] })
+  await clock.settle()
+  const ui = await $.ui.mount(pane(ASK_PANE_ID))
+
+  expect(pendingCloses(seen)).toHaveLength(1)
+  await sendRound(ui)
+  await answer
+  await ui.unmount()
+})
+
+test('a /clear clears the status line', async ($, on) => {
+  answerEnd(on)
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('first')] })
+  await clock.settle()
+
+  await $.session.end(ending('clear'))
+
+  expect(seen.statuses).toEqual([ONE_PENDING, undefined])
+})
+
+test('a resume leaves the status line as it was', async ($, on) => {
+  answerEnd(on)
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('first')] })
+  await clock.settle()
+
+  await $.session.end(ending('resume'))
+
+  expect(seen.statuses).toEqual([ONE_PENDING])
+})
+
+/** Queues the questions, then holds an `ask` round whose pane stays undrawn, so the round pins its own status line. */
+async function undrawnRoundOver($: Engine, on: On, queued: object[]) {
+  const { seen, clock } = await session(on, $)
+  if (queued.length > 0) await queue($, { questions: queued })
+  seen.refuse.undrawn = true
+  const answer = ask($, { questions: [question('asked', { recommended: 'b' })] })
+  await clock.settle()
+
+  return { seen, clock, answer }
+}
+
+/** Ends an undrawn round as the person does, by closing its pane, and lets the round notice. */
+async function endUndrawnRound(seen: Seen, clock: Awaited<ReturnType<typeof session>>['clock'], answer: Promise<unknown>) {
+  seen.closeByPerson(ASK_PANE_ID)
+  await clock.advance(250)
+  await answer
+  await clock.settle()
+}
+
+test('a queue call while an ask round is held writes no pending line over the round\'s own', async ($, on) => {
+  const { seen, clock, answer } = await undrawnRoundOver($, on, [named('first')])
+  const written = seen.statuses.length
+
+  await queue($, { questions: [named('second')] }, 'toolu_q2')
+  await clock.settle()
+
+  expect(seen.statuses.slice(written)).toEqual([])
+  await endUndrawnRound(seen, clock, answer)
+})
+
+test('the end of an ask round writes the count of the open questions after the round clears its own line', async ($, on) => {
+  const { seen, clock, answer } = await undrawnRoundOver($, on, [named('first')])
+  await queue($, { questions: [named('second')] }, 'toolu_q2')
+  await clock.settle()
+  const during = seen.statuses.length
+
+  await endUndrawnRound(seen, clock, answer)
+
+  expect(seen.statuses.slice(during)).toEqual([undefined, TWO_PENDING])
+})
+
+test('the end of an ask round that left no question open leaves the status line cleared', async ($, on) => {
+  const { seen, clock, answer } = await undrawnRoundOver($, on, [named('first')])
+  await pending($, { withdraw: ['first'] })
+  await clock.settle()
+
+  await endUndrawnRound(seen, clock, answer)
+
+  expect(lineOf(seen)).toBeUndefined()
+  expect(seen.statuses.filter(line => line?.includes('/pending') === true)).toEqual([ONE_PENDING])
+})
+
+test('an ask round drawn at once takes the old count off the status line, and its end writes it again', async ($, on) => {
+  const { seen, clock, answer, ui } = await roundHeldOver($, on, [named('first')])
+  await clock.settle()
+
+  expect(lineOf(seen)).toBeUndefined()
+  await sendRound(ui)
+  await answer
+  await clock.settle()
+
+  expect(lineOf(seen)).toBe(ONE_PENDING)
+  await ui.unmount()
+})
+
+/** Types a command as the person does. */
+const typeCommand = ($: Engine, command: string) => $.command.run({ command, args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
+
+test('the pending command is registered beside the question command, both to run at once', async ($, on) => {
+  const { seen } = await session(on, $)
+
+  expect(seen.commands.map(command => command.name).sort()).toEqual([PENDING_COMMAND, QUESTION_COMMAND])
+  expect(seen.commands.every(command => command.immediate === true)).toBe(true)
+  expect(seen.commands.every(command => command.description.length > 0)).toBe(true)
+})
+
+/** Queues two questions on a surface that draws no pane, so the command finds none standing. */
+async function queuedWithoutPane($: Engine, on: On) {
+  const { seen, clock } = await session(on, $, ['desktop'])
+  await queue($, { questions: [named('first'), named('second')] })
+  await clock.settle()
+
+  return seen
+}
+
+test('the pending command with questions open and no pane opens the pending pane with their rows, unfocused', async ($, on) => {
+  const seen = await queuedWithoutPane($, on)
+
+  const result = await typeCommand($, PENDING_COMMAND)
+
+  expect(result.text).toBe(PENDING_OPENED)
+  expect(pendingOpens(seen)).toHaveLength(1)
+  expect(pendingOpens(seen)[0]).toMatchObject({ id: PENDING_PANE_ID, rows: TWO_QUESTIONS_ROWS })
+  expect(pendingOpens(seen)[0]?.focus).toBeUndefined()
+})
+
+test('the pending command with the pane placed says so and opens no second pane', async ($, on) => {
+  const { seen, clock } = await session(on, $)
+  await queue($, { questions: [named('first'), named('second')] })
+  await clock.settle()
+  const opened = pendingOpens(seen).length
+
+  const result = await typeCommand($, PENDING_COMMAND)
+
+  expect(result.text).toBe(PENDING_ALREADY_SHOWN)
+  expect(pendingOpens(seen)).toHaveLength(opened)
+})
+
+test('the pending command with no question open says so and opens nothing', async ($, on) => {
+  const { seen } = await session(on, $)
+
+  const result = await typeCommand($, PENDING_COMMAND)
+
+  expect(result.text).toBe(NO_PENDING_QUESTIONS)
+  expect(seen.opens).toHaveLength(0)
+})
+
+test('the pending command while an ask round is held says the questions wait for its end and opens no pending pane', async ($, on) => {
+  const { seen, clock, answer, ui } = await roundHeldOver($, on, [named('first')])
+  const opened = pendingOpens(seen).length
+
+  const result = await typeCommand($, PENDING_COMMAND)
+
+  expect(result.text).toBe(ROUND_IS_OPEN)
+  expect(pendingOpens(seen)).toHaveLength(opened)
+  await sendRound(ui)
+  await answer
+  await clock.settle()
+  await ui.unmount()
+})
+
+test('the pending command whose open is not placed, with no surface attached, says the pane will show once a terminal is attached', async ($, on) => {
+  const seen = await queuedWithoutPane($, on)
+  seen.refuse.unplaced = true
+
+  const result = await typeCommand($, PENDING_COMMAND)
+
+  expect(result.text).toBe('the pending pane will show once a terminal is attached')
+  expect(pendingOpens(seen)).toHaveLength(1)
+})
+
+test('the pending command whose open fails says the pane did not open, with the failure', async ($, on) => {
+  const seen = await queuedWithoutPane($, on)
+  seen.refuse.open = 'no seat for the pane'
+
+  const result = await typeCommand($, PENDING_COMMAND)
+
+  expect(result.text).toContain('the pending pane did not open: ')
+  // The reason is the engine's own text for the rejected open.
+  expect(result.text).toContain('ui.open')
 })
