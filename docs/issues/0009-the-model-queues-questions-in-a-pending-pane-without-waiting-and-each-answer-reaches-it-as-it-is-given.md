@@ -46,6 +46,7 @@ timestamp: 2026-12-08T21:59:53Z
 ### Open questions
 
 - Settled 2026-12-08 by the owner's live smoke: `queue` returns at once; a pick with the session idle starts a turn with the answer; a pick while a turn runs enters that turn at its next step; the option picked is the one that comes back.
+- Live smoke owed by the owner (2026-12-09), each a case the test kit cannot drive: (1) `--resume` into a conversation with open questions brings the pane back; (2) `/clear` closes the pane and clears the status line; (3) a resume into a conversation that never queued anything, with the pane up, closes it and clears the line; (4) Enter in a typed question's field sends the text and picks no option; (5) typing `d` or a digit in that field, beside a question with options, triggers no shortcut; (6) `d` dismisses the question under the cursor; (7) `/pending` at 80 columns draws the pane; (8) after a plugin reload, answering the last question clears the status line.
 
 ### Acceptance
 
@@ -66,4 +67,4 @@ timestamp: 2026-12-08T21:59:53Z
 - S1e (done, bed73a5): the queue is kept with the transcript and the pane reopens on a resume | files: core/queue.ts, hooks/queue.tsx, hooks/register.tsx, tests/queue.test.tsx | after: S1d
 - S2 (done, c180975): a question without options takes a typed answer | files: core/queue.ts, hooks/queue.tsx, types/index.d.ts, tests/queue.test.tsx | after: S1e
 - S3 (done, d416afb): an `ask` round closes the pending pane and its end reopens it | files: hooks/register.tsx, hooks/queue.tsx, tests/queue.test.tsx | after: S1a
-- S4: a status line counts the open questions and `/pending` opens the pane | files: hooks/queue.tsx, hooks/register.tsx, tests/queue.test.tsx, tests/ask.test.tsx (the command-registration assertion only) | after: S1a
+- S4 (done, 06a488f): a status line counts the open questions and `/pending` opens the pane | files: hooks/queue.tsx, hooks/register.tsx, tests/queue.test.tsx, tests/ask.test.tsx (the command-registration assertion only) | after: S1a
