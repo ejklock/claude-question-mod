@@ -2,7 +2,7 @@
 type: Issue
 title: The model queues questions in a pending pane without waiting, and each answer reaches it as it is given
 description: A pending pane where the model queues questions without waiting; each answer is pushed back as the owner gives it.
-status: open
+status: closed
 timestamp: 2026-12-08T21:59:53Z
 ---
 
